@@ -14,12 +14,14 @@ final class VisionGuide {
     private var lastAnchor: CGPoint?
 
     // bias: EV offset the live frame was exposed with relative to the device's auto exposure.
-    func read(_ frame: CIImage, iso: Float = 0, seconds: Float = 0, bias: Float = 0, still: Bool = false) throws -> Plan {
+    func read(_ frame: CIImage, iso: Float = 0, seconds: Float = 0, bias: Float = 0, still: Bool = false,
+              mode: Mode = .photo) throws -> Plan {
         // Stills are analysed larger so eye landmarks and edge detail are measurable on small faces.
         let scale = min(1, (still ? 1600 : 640) / frame.extent.height)
         let small = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let image = context.createCGImage(small, from: small.extent) else { throw Failure.noFrame }
         var r = Reading()
+        r.mode = mode
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         let faces = VNDetectFaceRectanglesRequest()
         let body = VNDetectHumanBodyPoseRequest()
@@ -107,6 +109,15 @@ final class VisionGuide {
             }
         }
         if still { r.sharp = sharpness(image, boxes: areas) }
+        if !still && mode == .portrait && r.people > 0 {
+            let person = VNGeneratePersonSegmentationRequest()
+            person.qualityLevel = .balanced
+            person.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            if (try? handler.perform([person])) != nil, let buffer = person.results?.first?.pixelBuffer {
+                let mask = CIImage(cvPixelBuffer: buffer)
+                r.mask = context.createCGImage(mask, from: mask.extent)
+            }
+        }
         previous = pixels
         lastAnchor = r.subject?.anchor
         let stats = lmMeasure(pixels, Int32(w), Int32(h), regions, Int32(regions.count),

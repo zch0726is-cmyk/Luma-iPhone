@@ -6,23 +6,32 @@ import UIKit
 import Photos
 
 struct Options {
+    var mode = Mode.photo
+    var aperture: Float = 2.8
+    var ai = true          // AI framing: zoom, lens and crop
+    var level = true       // straighten small tilts
     var bestShot = true
-    var look = Look.auto
-    var crop = true
+    var look = Look.auto   // .auto = AI colour, .clear = no grading
     var grain = true
     var original = false
     var flash = false
 }
 
+enum ZoomOwner { case ai, user, off }
+
 struct Meter {
     var plan = Plan()
     var zoom: CGFloat = 1
+    var minZoom: CGFloat = 1
     var lenses: [CGFloat] = [1]
     var iso = 0
     var speed = 0
     var bias: Float = 0
     var front = false
     var flash = false
+    var depth = false
+    var director = ZoomOwner.ai
+    var roll: Double?
 }
 
 final class Finder: ObservableObject {
@@ -41,7 +50,15 @@ final class Capture: NSObject, ObservableObject {
     @Published var problem: String?
     @Published var notice: String?
     @Published var options = Options() {
-        didSet { let value = options; queue.async { self.settings = value } }
+        didSet {
+            let value = options, modeChanged = options.mode != oldValue.mode, aiChanged = options.ai != oldValue.ai
+            queue.async {
+                self.settings = value
+                if modeChanged { self.applyMode() }
+                if aiChanged || modeChanged { self.userZoom = false; self.aiSteady = 0 }
+                if let d = self.input?.device { self.publish(d) }
+            }
+        }
     }
 
     private let queue = DispatchQueue(label: "luma.camera", qos: .userInitiated)
@@ -81,6 +98,12 @@ final class Capture: NSObject, ObservableObject {
     private var pending: Burst?
     private var responsive = false
     private let motion = CMMotionManager()
+    // AI framing state. userZoom: the user took over the zoom; AI waits until they hand it back.
+    private var userZoom = false
+    private var aiSteady = 0
+    private var aiLast = 0.0
+    private var aiTarget: CGFloat?
+    private var stops: [CGFloat] = [1]
     private var manualUntil = 0.0
     private var requested = false
     private var tokens: [NSObjectProtocol] = []
@@ -106,7 +129,7 @@ final class Capture: NSObject, ObservableObject {
         queue.async {
             self.requested = active
             if !active {
-                if self.motion.isGyroActive { self.motion.stopGyroUpdates() }
+                if self.motion.isDeviceMotionActive { self.motion.stopDeviceMotionUpdates() }
                 if self.session.isRunning { self.session.stopRunning() }
                 self.resetGuide()
                 return
@@ -126,9 +149,9 @@ final class Capture: NSObject, ObservableObject {
         do {
             if input == nil { try configure(front: false) }
             if !session.isRunning { session.startRunning() }
-            if motion.isGyroAvailable && !motion.isGyroActive {
-                motion.gyroUpdateInterval = 1.0 / 60
-                motion.startGyroUpdates()
+            if motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive {
+                motion.deviceMotionUpdateInterval = 1.0 / 60
+                motion.startDeviceMotionUpdates()
             }
             guard session.isRunning else { throw Failure.configuration }
             DispatchQueue.main.async { self.problem = nil; self.ready = true }
@@ -152,7 +175,7 @@ final class Capture: NSObject, ObservableObject {
     }
 
     private func configure(front: Bool) throws {
-        let types: [AVCaptureDevice.DeviceType] = front ? [.builtInWideAngleCamera, .builtInTrueDepthCamera] :
+        let types: [AVCaptureDevice.DeviceType] = front ? [.builtInTrueDepthCamera, .builtInWideAngleCamera] :
             [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
         let position: AVCaptureDevice.Position = front ? .front : .back
         guard let d = types.compactMap({ AVCaptureDevice.default($0, for: .video, position: position) }).first else { throw Failure.noDevice }
@@ -184,6 +207,7 @@ final class Capture: NSObject, ObservableObject {
         if photo.isZeroShutterLagSupported { photo.isZeroShutterLagEnabled = true }
         if photo.isResponsiveCaptureSupported { photo.isResponsiveCaptureEnabled = true }
         responsive = photo.isResponsiveCaptureEnabled
+        configureDepth()
         let dimensions = d.activeFormat.supportedMaxPhotoDimensions
         let sizes = dimensions.sorted { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
         if let size = sizes.filter({ Int($0.width) * Int($0.height) <= 25_000_000 }).last ?? sizes.first {
@@ -204,6 +228,8 @@ final class Capture: NSObject, ObservableObject {
             if session.canAddControl(slider) { session.addControl(slider) }
         }
         resetGuide()
+        userZoom = false
+        aiTarget = nil
         setZoom(1)
         if (try? d.lockForConfiguration()) != nil {
             defer { d.unlockForConfiguration() }
@@ -212,6 +238,31 @@ final class Capture: NSObject, ObservableObject {
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
         }
         publish(d)
+    }
+
+    // Portrait needs depth and the portrait matte from the photo output. Changing it reconfigures
+    // the session briefly, so it only happens on a mode switch or a lens flip.
+    private func configureDepth() {
+        let want = settings.mode == .portrait
+        if photo.isDepthDataDeliverySupported { photo.isDepthDataDeliveryEnabled = want }
+        let matte = want && photo.isDepthDataDeliveryEnabled && photo.isPortraitEffectsMatteDeliverySupported
+        if photo.isPortraitEffectsMatteDeliverySupported { photo.isPortraitEffectsMatteDeliveryEnabled = matte }
+    }
+    private func applyMode() {
+        guard input != nil else { return }
+        session.beginConfiguration()
+        configureDepth()
+        session.commitConfiguration()
+        resetGuide()
+    }
+
+    func resumeAI() {
+        queue.async {
+            self.userZoom = false
+            self.aiSteady = 0
+            self.aiLast = 0
+            if let d = self.input?.device { self.publish(d) }
+        }
     }
 
     func flip() {
@@ -224,11 +275,23 @@ final class Capture: NSObject, ObservableObject {
         }
     }
 
-    func zoom(_ value: CGFloat) { queue.async { if self.pending == nil { self.setZoom(value) } } }
+    // Pinch, lens buttons and the Camera Control all hand the zoom to the user.
+    func zoom(_ value: CGFloat) {
+        queue.async {
+            guard self.pending == nil else { return }
+            self.userZoom = true
+            self.aiTarget = nil
+            let before = self.lastZoom
+            self.setZoom(value)
+            if abs(before - self.lastZoom) > 0.1 { self.resetGuide() }
+            if let d = self.input?.device { self.publish(d) }
+        }
+    }
     private func setZoom(_ value: CGFloat) {
         guard let d = input?.device, (try? d.lockForConfiguration()) != nil else { return }
         defer { d.unlockForConfiguration() }
         d.videoZoomFactor = min(d.maxAvailableVideoZoomFactor, max(d.minAvailableVideoZoomFactor, value / d.displayVideoZoomFactorMultiplier))
+        lastZoom = d.videoZoomFactor
     }
 
     func tap(_ p: CGPoint) {
@@ -267,6 +330,7 @@ final class Capture: NSObject, ObservableObject {
                 nextFocus = now + (p.moving ? 0.34 : 0.95)
             }
         }
+        direct(p, device: d, now: now)
         if now > nextEV && !d.isAdjustingExposure && abs(d.exposureTargetBias - p.ev) > 0.10 && (try? d.lockForConfiguration()) != nil {
             let limited = d.exposureTargetBias + min(0.28, max(-0.28, p.ev - d.exposureTargetBias))
             let ev = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, limited))
@@ -275,6 +339,37 @@ final class Capture: NSObject, ObservableObject {
             nextEV = now + 0.65
         }
         publish(d)
+    }
+
+    // AI framing: move the zoom (and with it the lens on multi-camera iPhones) toward the view the
+    // framing engine wants. Changes need three agreeing readings, at least 18%, and 1.6 s apart.
+    // Moving subjects only get large corrections. The final position is done by the still crop.
+    private func direct(_ p: Plan, device d: AVCaptureDevice, now: Double) {
+        guard settings.ai, !userZoom, !d.isRampingVideoZoom, let f = p.framing else { aiSteady = 0; return }
+        let m = d.displayVideoZoomFactorMultiplier
+        let current = d.videoZoomFactor * m
+        let low = d.minAvailableVideoZoomFactor * m
+        // AI never goes past twice the longest lens (the front camera only crops).
+        // Portrait stays optical so depth and detail hold up.
+        let longest = stops.max() ?? 1
+        let ceiling = d.position == .front ? low : (settings.mode == .portrait ? longest : longest * 2)
+        let high = max(low, min(d.maxAvailableVideoZoomFactor * m, ceiling))
+        let target = Framer.zoom(for: f, current: current, range: low...high, lenses: stops)
+        let change = abs(log(target / current))
+        guard change > log(1.18) else { aiSteady = 0; return }
+        aiSteady += 1
+        guard aiSteady >= 3, now - aiLast > 1.6, !p.moving || change > log(1.6),
+              (try? d.lockForConfiguration()) != nil else { return }
+        d.ramp(toVideoZoomFactor: target / m, withRate: 2.4)
+        d.unlockForConfiguration()
+        aiTarget = target / m
+        aiLast = now
+        aiSteady = 0
+    }
+
+    private func roll() -> Double? {
+        guard let g = motion.deviceMotion?.gravity, abs(g.z) < 0.8 else { return nil }
+        return atan2(g.x, -g.y)
     }
 
     private func publish(_ d: AVCaptureDevice) {
@@ -287,8 +382,12 @@ final class Capture: NSObject, ObservableObject {
         }
         let duration = d.exposureDuration.seconds
         let speed = duration.isFinite && duration > 0 ? max(1, Int((1 / duration).rounded())) : 0
-        let value = Meter(plan: plan, zoom: d.videoZoomFactor * m, lenses: stops, iso: Int(max(0,d.iso)),
-                          speed: speed, bias: d.exposureTargetBias, front: d.position == .front, flash: d.hasFlash)
+        self.stops = stops
+        let director: ZoomOwner = !settings.ai ? .off : (userZoom ? .user : .ai)
+        let value = Meter(plan: plan, zoom: d.videoZoomFactor * m, minZoom: d.minAvailableVideoZoomFactor * m,
+                          lenses: stops, iso: Int(max(0,d.iso)), speed: speed, bias: d.exposureTargetBias,
+                          front: d.position == .front, flash: d.hasFlash, depth: photo.isDepthDataDeliveryEnabled,
+                          director: director, roll: roll())
         DispatchQueue.main.async { self.meter = value }
     }
 }
@@ -302,7 +401,11 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
         let image = Recipe.portrait(CIImage(cvPixelBuffer: buffer))
         let factor = min(1, 1080 / image.extent.height)
         let small = image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-        if abs(lastZoom - d.videoZoomFactor) > 0.1 {
+        if !d.isRampingVideoZoom && abs(lastZoom - d.videoZoomFactor) > 0.1 {
+            // A change we did not ask for came from the Camera Control slider: the user is zooming.
+            if let t = aiTarget, abs(t - d.videoZoomFactor) > 0.05 { userZoom = true }
+            if aiTarget == nil && !userZoom && settings.ai && pending == nil { userZoom = true }
+            aiTarget = nil
             lastZoom = d.videoZoomFactor
             resetGuide()
             publish(d)
@@ -310,14 +413,14 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
         if !reading && now > nextAnalysis {
             reading = true
             nextAnalysis = now + (hot ? 1.2 : (plan.moving ? 0.23 : 0.36))
-            let token = generation, reader = guide
+            let token = generation, reader = guide, mode = settings.mode
             let iso = d.iso, seconds = Float(d.exposureDuration.seconds)
             // Effective offset of this frame from the device's own exposure: the bias we set plus
             // whatever is still settling. Lets the meter compute an absolute target.
             let offset = d.exposureTargetOffset
             let bias = min(2, max(-2, d.exposureTargetBias + (offset.isFinite ? offset : 0)))
             analysis.async {
-                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds, bias: bias) }
+                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds, bias: bias, mode: mode) }
                 self.queue.async {
                     self.reading = false
                     guard token == self.generation, self.requested else { return }
@@ -331,7 +434,11 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
             previewRecipe = Recipe(choice: settings.look, plan: plan)
         }
         guard let recipe = previewRecipe else { return }
-        let display = recipe.render(small, final: false)
+        var source = small
+        if settings.mode == .portrait, let person = plan.mask {
+            source = Bokeh.preview(small, person: person, aperture: settings.aperture)
+        }
+        let display = recipe.render(source, final: false)
         if let frame = preview.createCGImage(display, from: display.extent) {
             frameInFlight = true
             DispatchQueue.main.async {
@@ -363,12 +470,13 @@ extension Capture: AVCapturePhotoCaptureDelegate {
             let fresh = now - self.lastReading < 0.85
             let p = fresh ? self.plan : Plan()
             let seconds = Float(d.exposureDuration.seconds)
-            let canPair = opts.bestShot && !opts.flash && fresh && (p.moving || !p.faces.isEmpty)
+            let canPair = opts.bestShot && opts.mode == .photo && !opts.flash && fresh && (p.moving || !p.faces.isEmpty)
                 && p.light?.dark == 0 && d.iso < 950 && seconds > 0 && seconds < 0.034
                 && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
                 && !ProcessInfo.processInfo.isLowPowerModeEnabled
             let info = SequenceInfo(preview: p, options: opts, mirror: d.position == .front, iso: d.iso,
-                                    seconds: seconds, allowCrop: opts.crop && fresh && !p.moving && now > self.manualUntil)
+                                    seconds: seconds, allowCrop: opts.ai && fresh && !p.moving && now > self.manualUntil,
+                                    roll: self.roll())
             // Groups blink more: with three or more people take a third frame.
             let crowd = max(p.people, p.faces.count) >= 3
             let limit = canPair ? (crowd ? 3 : 2) : 1
@@ -383,7 +491,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
     }
 
     private func whenSteady(until deadline: Double, _ go: @escaping () -> Void) {
-        let spin = motion.gyroData.map { r -> Double in
+        let spin = motion.deviceMotion.map { r -> Double in
             let v = r.rotationRate
             return (v.x * v.x + v.y * v.y + v.z * v.z).squareRoot()
         } ?? 0
@@ -404,6 +512,10 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         spec.maxPhotoDimensions = photo.maxPhotoDimensions
         spec.photoQualityPrioritization = shot.info.preview.moving && shot.info.preview.light?.dark == 0 ? .balanced : .quality
         if shot.info.options.flash && photo.supportedFlashModes.contains(.auto) { spec.flashMode = .auto }
+        if shot.info.options.mode == .portrait && photo.isDepthDataDeliveryEnabled {
+            spec.isDepthDataDeliveryEnabled = true
+            spec.isPortraitEffectsMatteDeliveryEnabled = photo.isPortraitEffectsMatteDeliveryEnabled
+        }
         shot.ids.append(spec.uniqueID)
         shot.outstanding.insert(spec.uniqueID)
         shot.tries += 1
@@ -454,6 +566,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                     self.last = chosen.photo
                     let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
                     var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
+                    if !chosen.note.isEmpty { label += " · " + chosen.note }
                     if chosen.blink { label += " · 可能有人闭眼" }
                     self.lastSelection = label
                     self.saved = false

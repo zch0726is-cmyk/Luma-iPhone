@@ -10,10 +10,12 @@ struct LumaApp: App {
 }
 
 let gold = Color(red: 1, green: 0.81, blue: 0.37)
+let apertures: [Float] = [1.4, 2, 2.8, 4, 5.6, 8, 11, 16]
 
 struct CameraScreen: View {
     @StateObject private var camera = Capture()
     @Environment(\.scenePhase) private var phase
+    @Namespace private var glass
     @State private var settings = false
     @State private var review = false
     @State private var grid = false
@@ -23,27 +25,34 @@ struct CameraScreen: View {
     @State private var count = 0
     @State private var timerTask: Task<Void, Never>?
     @State private var lastTap: CGPoint?
-    @State private var blink = false
+    @State private var flash = false
     @State private var replace = false
     @State private var zoomBase: CGFloat?
+    @State private var apertureOpen = false
+    @State private var shots = 0
     private var plan: Plan { camera.meter.plan }
-    private var look: Look { camera.options.look == .auto ? plan.look : camera.options.look }
+    private var portrait: Bool { camera.options.mode == .portrait }
     private var enabled: Bool { camera.ready && !camera.busy && !settings && !review && !replace && phase == .active }
+    private var settled: Bool { camera.options.ai && camera.meter.director == .ai && plan.framing != nil && !plan.moving }
 
     var body: some View {
         GeometryReader { geo in
-            let w = max(1, min(geo.size.width, (geo.size.height - 199) * 0.75))
-            VStack(spacing: 0) {
-                header.frame(height: 50)
-                Spacer(minLength: 0)
-                finder.frame(width: w, height: w * 4 / 3)
-                    .clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
-                Spacer(minLength: 0)
-                looks.frame(height: 52)
-                controls.frame(height: 88)
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            let w = geo.size.width
+            let h = w * 4 / 3
+            ZStack(alignment: .top) {
+                Color.black.ignoresSafeArea()
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 52)
+                    finder.frame(width: w, height: h)
+                        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                    Spacer(minLength: 0)
+                    lensRow.frame(height: 48)
+                    modes.frame(height: 40)
+                    controls.frame(height: 96).padding(.bottom, 6)
+                }
+                header.frame(height: 52)
+            }
         }
-        .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .onCameraCaptureEvent(isEnabled: enabled) { event in
             if event.phase == .ended { shutter() }
@@ -54,6 +63,10 @@ struct CameraScreen: View {
             camera.activate(newValue == .active)
         }
         .onChange(of: plan.scene) { _, _ in pose = 0 }
+        .onChange(of: camera.options.mode) { _, _ in apertureOpen = false }
+        .sensoryFeedback(.selection, trigger: camera.options.mode)
+        .sensoryFeedback(.impact(weight: .light), trigger: settled)
+        .sensoryFeedback(.impact(weight: .medium), trigger: shots)
         .task(id: camera.notice) {
             if camera.notice != nil {
                 try? await Task.sleep(for: .seconds(2.4))
@@ -69,74 +82,117 @@ struct CameraScreen: View {
         }
     }
 
+    // MARK: Top bar
+
     private var header: some View {
-        HStack(spacing: 10) {
-            Button { camera.options.flash.toggle() } label: {
-                Image(systemName: camera.options.flash && camera.meter.flash ? "bolt.badge.a.fill" : "bolt.slash.fill")
-                    .foregroundStyle(camera.options.flash && camera.meter.flash ? gold : .white).frame(width: 26, height: 30)
-            }.disabled(!camera.meter.flash).accessibilityLabel("自动闪光灯")
-            Spacer()
-            HStack(spacing: 7) {
-                Image(systemName: "camera.aperture").foregroundStyle(gold)
-                Text("映光").tracking(3).fontWeight(.semibold)
-            }.accessibilityElement(children: .combine)
-            Spacer()
-            Button { timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0) } label: {
-                Group {
-                    if timer > 0 { Text("\(timer)s").font(.subheadline.bold()).foregroundStyle(gold) }
-                    else { Image(systemName: "timer") }
-                }.frame(width: 26, height: 30)
-            }.accessibilityLabel("定时拍照 \(timer) 秒")
-            Button { settings = true } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 26, height: 30)
-            }.accessibilityLabel("拍摄设置")
-        }.padding(.horizontal, 16).buttonStyle(.glass).buttonBorderShape(.circle)
-            .disabled(count > 0).opacity(camera.fullscreen ? 0 : 1)
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button { camera.options.flash.toggle() } label: {
+                    Image(systemName: camera.options.flash && camera.meter.flash ? "bolt.badge.a.fill" : "bolt.slash.fill")
+                        .foregroundStyle(camera.options.flash && camera.meter.flash ? gold : .white)
+                        .frame(width: 40, height: 40)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .disabled(!camera.meter.flash).accessibilityLabel("自动闪光灯")
+                Spacer(minLength: 0)
+                aiPill
+                Spacer(minLength: 0)
+                Button { timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0) } label: {
+                    Group {
+                        if timer > 0 { Text("\(timer)s").font(.subheadline.bold()).foregroundStyle(gold) }
+                        else { Image(systemName: "timer") }
+                    }.frame(width: 40, height: 40)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("定时拍照 \(timer) 秒")
+                Button { settings = true } label: {
+                    Image(systemName: "slider.horizontal.3").frame(width: 40, height: 40)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("拍摄设置")
+            }
+        }
+        .buttonStyle(.plain).foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .disabled(count > 0).opacity(camera.fullscreen ? 0 : 1)
     }
+
+    private var aiTitle: String {
+        switch camera.meter.director {
+        case .off: return "AI 构图已关"
+        case .user: return "手动 · 轻点交给 AI"
+        case .ai:
+            guard let f = plan.framing else { return "AI 构图" }
+            return "AI · " + f.label
+        }
+    }
+
+    private var aiPill: some View {
+        Button {
+            switch camera.meter.director {
+            case .user: camera.resumeAI()
+            case .off: camera.options.ai = true
+            case .ai: settings = true
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: camera.meter.director == .user ? "hand.point.up.left" : "sparkles")
+                    .symbolEffect(.pulse, isActive: camera.meter.director == .ai && plan.framing == nil && camera.ready)
+                Text(aiTitle).font(.footnote.weight(.semibold)).lineLimit(1)
+            }
+            .foregroundStyle(camera.meter.director == .ai ? gold : .white)
+            .padding(.horizontal, 14).frame(height: 40)
+        }
+        .glassEffect(.regular.tint(camera.meter.director == .ai ? gold.opacity(0.18) : .clear).interactive(), in: .capsule)
+        .accessibilityLabel(aiTitle)
+    }
+
+    // MARK: Viewfinder
 
     private var finder: some View {
         GeometryReader { g in
             ZStack {
-                Color(white: 0.095)
+                Color(white: 0.08)
                 Feed(finder: camera.finder)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
-                        let point = CGPoint(x: location.x / g.size.width, y: location.y / g.size.height)
-                        camera.tap(point)
+                        camera.tap(CGPoint(x: location.x / g.size.width, y: location.y / g.size.height))
                         lastTap = location
                     }
                     .simultaneousGesture(MagnifyGesture().onChanged { v in
                         if zoomBase == nil { zoomBase = camera.meter.zoom }
-                        camera.zoom(min(10, max(0.5, (zoomBase ?? 1) * v.magnification)))
+                        camera.zoom(min(15, max(0.5, (zoomBase ?? 1) * v.magnification)))
                     }.onEnded { _ in zoomBase = nil })
+                    .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { v in
+                        guard abs(v.translation.width) > 80, abs(v.translation.height) < 70, count == 0 else { return }
+                        camera.options.mode = v.translation.width < 0 ? .portrait : .photo
+                    })
                 if camera.ready {
-                    Overlay(plan: plan, grid: grid, guides: guides, crop: camera.options.crop)
+                    Overlay(plan: plan, grid: grid, guides: guides, ai: camera.options.ai, roll: camera.meter.roll,
+                            level: camera.options.level)
                         .allowsHitTesting(false)
+                        .animation(.smooth(duration: 0.35), value: plan.aiCrop)
                     if let tap = lastTap {
-                        RoundedRectangle(cornerRadius: 8).stroke(gold, lineWidth: 1.5)
-                            .frame(width: 62, height: 62).position(tap).allowsHitTesting(false)
+                        RoundedRectangle(cornerRadius: 10).stroke(gold, lineWidth: 1.5)
+                            .frame(width: 66, height: 66).position(tap).allowsHitTesting(false)
                             .task(id: tap) {
                                 try? await Task.sleep(for: .seconds(1))
                                 if !Task.isCancelled { lastTap = nil }
                             }
                     }
                     if !camera.fullscreen {
-                        VStack {
-                            HStack {
-                                Label(plan.scene, systemImage: "sparkles").foregroundStyle(gold)
-                                if plan.moving || (plan.light?.backlit == 1 && !plan.faces.isEmpty) {
-                                    Text(plan.advice).font(.caption2)
-                                }
-                                Spacer()
-                                Text(look.rawValue).tracking(1)
-                            }.font(.footnote.weight(.semibold)).shadow(radius: 3)
-                            Spacer()
-                            zooms
+                        VStack(spacing: 10) {
+                            HStack(spacing: 8) {
+                                sceneChip
+                                Spacer(minLength: 0)
+                            }
+                            Spacer(minLength: 0)
                             if guides { coaching }
-                        }.padding(14)
+                        }.padding(12)
                     }
                     if count > 0 {
-                        Text("\(count)").font(.system(size: 98, weight: .thin, design: .rounded)).shadow(radius: 12)
+                        Text("\(count)").font(.system(size: 104, weight: .thin, design: .rounded))
+                            .contentTransition(.numericText(countsDown: true)).shadow(radius: 12)
                     }
                 } else if let problem = camera.problem {
                     VStack(spacing: 18) {
@@ -147,130 +203,246 @@ struct CameraScreen: View {
                     }.padding()
                 } else { ProgressView() }
                 if let notice = camera.notice {
-                    Text(notice).font(.callout).padding().background(.ultraThinMaterial, in: Capsule())
+                    Text(notice).font(.callout.weight(.medium)).padding(.horizontal, 18).padding(.vertical, 12)
+                        .glassEffect(.regular, in: .capsule)
+                        .transition(.scale.combined(with: .opacity))
                 }
-                if blink { Color.black.opacity(0.75).allowsHitTesting(false) }
+                if flash { Color.black.opacity(0.7).allowsHitTesting(false) }
             }
+            .animation(.smooth, value: camera.notice)
         }
+    }
+
+    private var sceneChip: some View {
+        HStack(spacing: 5) {
+            Image(systemName: portrait ? "person.crop.circle" : "camera.aperture")
+            Text(plan.light == nil ? plan.scene : plan.scene + " · " + plan.advice)
+        }
+        .font(.caption.weight(.semibold)).foregroundStyle(.white)
+        .padding(.horizontal, 10).frame(height: 28)
+        .glassEffect(.clear, in: .capsule)
+    }
+
+    // What the person can still do that the AI cannot: move, step back, pose.
+    private var hint: String {
+        if let f = plan.framing, camera.options.ai {
+            let outside = f.view.minX < -0.08 || f.view.maxX > 1.08 || f.view.minY < -0.08 || f.view.maxY > 1.08
+            if outside && camera.meter.zoom <= camera.meter.minZoom * 1.03 { return "后退一步，画面装不下" }
+            if plan.moving { return "动态抓拍，AI 暂不裁切" }
+            if camera.meter.director == .ai { return "AI 已构图 · " + f.label }
+        }
+        if portrait && plan.subject == nil { return "人像模式：让人物或主体进入画面" }
+        return plan.direction
     }
 
     private var coaching: some View {
         Button { pose += 1 } label: {
-            HStack(spacing: 10) {
-                Image(systemName: plan.scene.contains("人像") || plan.scene == "合影" ? "figure.stand" : "viewfinder")
+            HStack(spacing: 12) {
+                Image(systemName: settled ? "checkmark.circle.fill" : (plan.people > 0 ? "figure.stand" : "viewfinder"))
                     .foregroundStyle(gold).font(.title2)
+                    .contentTransition(.symbolEffect(.replace))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(plan.direction).font(.subheadline.weight(.semibold))
-                    Text(plan.poses[pose % plan.poses.count]).font(.caption).foregroundStyle(.white.opacity(0.84))
+                    Text(hint).font(.subheadline.weight(.semibold))
+                    Text(plan.poses[pose % plan.poses.count]).font(.caption).foregroundStyle(.white.opacity(0.85))
                 }.minimumScaleFactor(0.75).lineLimit(2)
                 Spacer(minLength: 0)
-                Image(systemName: "arrow.triangle.2.circlepath").font(.footnote)
-            }.padding(.vertical, 10).padding(.horizontal, 14)
-                .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 20))
-                .glassEffect(.clear.interactive(), in: .rect(cornerRadius: 20))
-        }.buttonStyle(.plain).accessibilityHint("切换拍摄建议")
+                Image(systemName: "arrow.triangle.2.circlepath").font(.footnote).foregroundStyle(.white.opacity(0.7))
+            }
+            .foregroundStyle(.white)
+            .padding(.vertical, 10).padding(.horizontal, 14)
+            .glassEffect(.clear.interactive(), in: .rect(cornerRadius: 22))
+        }.buttonStyle(.plain).accessibilityHint("切换姿势建议")
     }
 
-    private func zoomButton(_ factor: CGFloat) -> some View {
-        let selected = abs(factor - camera.meter.zoom) < 0.05
-        let number = String(format: factor.rounded() == factor ? "%.0f" : "%.1f", Double(factor))
-        let title = selected ? number + "×" : number
-        let tint: Color = selected ? gold : Color.white
-        let fill = Color.white.opacity(selected ? 0.16 : 0)
-        return Button { camera.zoom(factor) } label: {
-            Text(title).font(.footnote.bold()).foregroundStyle(tint)
-                .frame(width: 40, height: 36).background(fill, in: Capsule())
+    // MARK: Lenses and aperture
+
+    private func lensTitle(_ factor: CGFloat, selected: Bool) -> String {
+        let value = Double(selected ? camera.meter.zoom : factor)
+        let number = value.rounded() == value ? String(format: "%.0f", value) : String(format: "%.1f", value)
+        return selected ? number + "×" : number
+    }
+
+    private func isCurrent(_ factor: CGFloat) -> Bool {
+        let lenses = camera.meter.lenses
+        let zoom = camera.meter.zoom
+        guard let i = lenses.firstIndex(of: factor) else { return false }
+        let next: CGFloat = i + 1 < lenses.count ? lenses[i + 1] : .greatestFiniteMagnitude
+        return zoom >= factor * 0.97 && zoom < next * 0.97
+    }
+
+    private var lensRow: some View {
+        GlassEffectContainer(spacing: 12) {
+            HStack(spacing: 12) {
+                if portrait {
+                    if apertureOpen { apertureSlider } else { apertureChip }
+                }
+                if !apertureOpen {
+                    HStack(spacing: 2) {
+                        ForEach(camera.meter.lenses, id: \.self) { z in
+                            let selected = isCurrent(z)
+                            Button { camera.zoom(z) } label: {
+                                Text(lensTitle(z, selected: selected))
+                                    .font(.footnote.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(selected ? gold : .white)
+                                    .frame(minWidth: 38, minHeight: 36)
+                                    .background(Color.white.opacity(selected ? 0.14 : 0), in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID("lenses", in: glass)
+                }
+            }
         }
+        .animation(.bouncy(duration: 0.35), value: apertureOpen)
+        .opacity(camera.fullscreen ? 0 : 1)
     }
 
-    private var zooms: some View {
-        HStack(spacing: 0) {
-            ForEach(camera.meter.lenses, id: \.self) { z in
-                zoomButton(z)
-            }
-            if !camera.meter.lenses.contains(where: { abs($0 - camera.meter.zoom) < 0.05 }) {
-                Text(String(format: "%.1f×", camera.meter.zoom)).font(.footnote.bold()).foregroundStyle(gold).padding(.horizontal, 6)
-            }
-        }.buttonStyle(.plain).padding(3).background(.black.opacity(0.48), in: Capsule())
+    private var apertureChip: some View {
+        Button { apertureOpen = true } label: {
+            Text(String(format: "ƒ%.1f", Double(camera.options.aperture)).replacingOccurrences(of: ".0", with: ""))
+                .font(.footnote.weight(.bold).monospacedDigit()).foregroundStyle(gold)
+                .frame(width: 56, height: 42)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffectID("aperture", in: glass)
+        .accessibilityLabel("光圈 \(camera.options.aperture)")
     }
 
-    private var looks: some View {
-        HStack(spacing: 0) {
-            ForEach(Look.allCases) { style in
-                let chosen = camera.options.look == style
-                Button { camera.options.look = style } label: {
-                    Text(style.title).font(.subheadline.weight(chosen ? .semibold : .regular))
-                        .foregroundStyle(chosen ? gold : .white.opacity(0.78))
-                        .frame(maxWidth: .infinity).frame(height: 36)
-                        .background(gold.opacity(chosen ? 0.13 : 0), in: Capsule())
-                }.accessibilityLabel(style.rawValue).accessibilityAddTraits(chosen ? .isSelected : [])
+    private var apertureIndex: Binding<Double> {
+        Binding(
+            get: { Double(apertures.firstIndex(of: camera.options.aperture) ?? 2) },
+            set: { camera.options.aperture = apertures[min(apertures.count - 1, max(0, Int($0.rounded())))] }
+        )
+    }
+
+    private var apertureSlider: some View {
+        HStack(spacing: 10) {
+            Text(String(format: "ƒ%g", Double(camera.options.aperture)))
+                .font(.footnote.weight(.bold).monospacedDigit()).foregroundStyle(gold).frame(width: 44)
+            Slider(value: apertureIndex, in: 0...Double(apertures.count - 1), step: 1)
+                .tint(gold)
+            Button { apertureOpen = false } label: {
+                Image(systemName: "checkmark").font(.footnote.bold()).frame(width: 30, height: 30)
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14).frame(height: 44)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .glassEffectID("aperture", in: glass)
+        .padding(.horizontal, 24)
+        .sensoryFeedback(.selection, trigger: camera.options.aperture)
+    }
+
+    // MARK: Modes and shutter
+
+    private var modes: some View {
+        HStack(spacing: 26) {
+            ForEach(Mode.allCases) { m in
+                let chosen = camera.options.mode == m
+                Button { withAnimation(.snappy) { camera.options.mode = m } } label: {
+                    Text(m.rawValue)
+                        .font(.subheadline.weight(chosen ? .bold : .medium))
+                        .foregroundStyle(chosen ? gold : .white.opacity(0.7))
+                        .tracking(2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(chosen ? .isSelected : [])
             }
-        }.buttonStyle(.plain).padding(.horizontal, 12).opacity(camera.fullscreen ? 0 : 1)
+        }
+        .disabled(count > 0 || camera.busy)
+        .opacity(camera.fullscreen ? 0 : 1)
     }
 
     private var controls: some View {
-        HStack {
-            Button { if camera.last != nil { review = true } else { settings = true } } label: {
-                if let data = camera.last, let thumb = thumbnail(data) {
-                    Image(uiImage: thumb).resizable().scaledToFill().frame(width: 50, height: 50)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                } else {
-                    Image(systemName: "info.circle").font(.title2).frame(width: 50, height: 50).glassEffect()
+        GlassEffectContainer(spacing: 20) {
+            HStack {
+                Button { if camera.last != nil { review = true } else { settings = true } } label: {
+                    Group {
+                        if let data = camera.last, let thumb = thumbnail(data) {
+                            Image(uiImage: thumb).resizable().scaledToFill()
+                                .frame(width: 54, height: 54)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else {
+                            Image(systemName: "photo.on.rectangle").font(.title3).frame(width: 54, height: 54)
+                        }
+                    }
                 }
-            }.accessibilityLabel(camera.last == nil ? "拍摄信息" : "查看上张照片")
-            Spacer()
-            Button(action: shutter) {
-                ZStack {
-                    Circle().stroke(.white, lineWidth: 3).frame(width: 76, height: 76)
-                    if camera.busy { ProgressView() }
-                    else if count > 0 { RoundedRectangle(cornerRadius: 7).fill(gold).frame(width: 30,height: 30) }
-                    else { Circle().fill(.white).frame(width: 65, height: 65) }
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 16))
+                .accessibilityLabel(camera.last == nil ? "拍摄信息" : "查看上张照片")
+                Spacer()
+                Button(action: shutter) {
+                    ZStack {
+                        Circle().fill(portrait ? gold : .white).frame(width: 64, height: 64)
+                            .scaleEffect(camera.busy ? 0.86 : 1)
+                        if camera.busy { ProgressView().tint(.black) }
+                        else if count > 0 { RoundedRectangle(cornerRadius: 7).fill(.black).frame(width: 26, height: 26) }
+                    }
+                    .frame(width: 82, height: 82)
+                    .animation(.snappy, value: camera.busy)
                 }
-            }.disabled(!enabled).accessibilityLabel(count > 0 ? "取消倒计时" : "拍照")
-            Spacer()
-            Button { camera.flip() } label: {
-                Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title2)
-                    .frame(width: 50, height: 50).glassEffect(.regular.interactive())
-            }.disabled(!enabled || count > 0).accessibilityLabel("切换前后摄像头")
-        }.padding(.horizontal, 38).buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .disabled(!enabled && count == 0)
+                .accessibilityLabel(count > 0 ? "取消倒计时" : (portrait ? "拍摄人像" : "拍照"))
+                Spacer()
+                Button { camera.flip() } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath").font(.title3.weight(.semibold))
+                        .frame(width: 54, height: 54)
+                }
+                .glassEffect(.regular.interactive(), in: .circle)
+                .disabled(!enabled || count > 0)
+                .accessibilityLabel("切换前后摄像头")
+            }
+        }
+        .buttonStyle(.plain).foregroundStyle(.white)
+        .padding(.horizontal, 34)
+    }
+
+    // MARK: Settings and review
+
+    private var aiColour: Binding<Bool> {
+        Binding(get: { camera.options.look == .auto }, set: { camera.options.look = $0 ? .auto : .clear })
     }
 
     private var preferences: some View {
         NavigationStack {
             Form {
-                Section("取景") {
-                    Toggle("智能两张优选", isOn: $camera.options.bestShot)
+                Section {
+                    Toggle("AI 构图", isOn: $camera.options.ai)
+                    Text("AI 根据人物和主体自动选择镜头与焦距，并在拍摄后精确裁切到预览中的取景框。手动缩放或点倍率后由你控制，轻点顶部的“手动”交还给 AI。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("自动校平", isOn: $camera.options.level)
+                    Toggle("AI 调色", isOn: aiColour)
+                    Toggle("智能优选", isOn: $camera.options.bestShot)
                     if camera.options.bestShot {
-                        Text("光线合适的人像或动态场景会尝试连拍两张，只保存选中的照片。拍摄完成前请保持取景。")
+                        Text("光线合适的人像或动态场景连拍两张，三人以上拍三张，按睁眼、清晰度和曝光挑选。人像模式只拍一张。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                } header: { Text("AI") }
+                Section("取景") {
                     Toggle("构图与姿势提示", isOn: $guides)
                     Toggle("九宫格", isOn: $grid)
-                    Toggle("自动微裁切", isOn: $camera.options.crop)
                     Toggle("胶片颗粒", isOn: $camera.options.grain)
                     Toggle("同时保留原片", isOn: $camera.options.original)
                 }
-                Section("相机自动测光") {
-                    LabeledContent("当前策略", value: plan.advice)
-                    if let m = plan.light {
-                        LabeledContent("高光接近溢出", value: String(format: "%.1f%%", m.clipped * 100))
-                        if !plan.faces.isEmpty {
-                            LabeledContent("参与测光的人脸", value: "\(m.count)")
-                        }
-                    }
+                Section("当前画面") {
                     LabeledContent("场景", value: plan.scene)
-                    LabeledContent("风格", value: look.rawValue)
+                    LabeledContent("测光策略", value: plan.advice)
+                    if let f = plan.framing { LabeledContent("AI 取景", value: f.label) }
+                    LabeledContent("焦距", value: String(format: "%.1f×", Double(camera.meter.zoom)))
                     LabeledContent("感光度", value: "ISO \(camera.meter.iso)")
                     LabeledContent("快门", value: camera.meter.speed > 0 ? "1/\(camera.meter.speed) s" : "—")
                     LabeledContent("曝光补偿", value: String(format: "%+.2f EV", camera.meter.bias))
+                    if portrait { LabeledContent("景深数据", value: camera.meter.depth ? "可用" : "此镜头不支持，改用智能分割") }
                 }
-                Section("拍摄方法") {
-                    Text("轻点对焦，双指缩放。轻点建议卡切换姿势。按相机控制键拍照，支持的设备还可轻按后滑动变焦。")
-                    Text("金色圆环标出建议位置。边缘暗区指示预计裁切范围，按下快门后会复核主体。滤镜数字为风格名称，实际 ISO 由相机决定。")
-                    Text("识别和调色都在设备上完成。站位只参考画面，请先确认周围安全。")
+                Section("说明") {
+                    Text("左右滑动取景器切换拍照与人像。轻点对焦，双指缩放。相机控制键可拍照和滑动变焦。")
+                    Text("取景框外的暗区是 AI 预计裁掉的部分。人像预览为近似效果，成片使用景深与人像蒙版重新计算。")
+                    Text("识别、构图和调色都在设备上完成。站位只参考画面，请先确认周围安全。")
                     systemSettings
                 }
-            }.navigationTitle("拍摄设置").navigationBarTitleDisplayMode(.inline)
+            }.navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("完成") { settings = false } }
         }
     }
@@ -284,9 +456,12 @@ struct CameraScreen: View {
     private var reviewScreen: some View {
         NavigationStack {
             if let data = camera.last, let image = UIImage(data: data) {
-                VStack {
+                VStack(spacing: 14) {
                     Image(uiImage: image).resizable().scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .padding(.horizontal)
                     Text(camera.lastSelection).font(.footnote).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).padding(.horizontal)
                     if !camera.saved && !camera.busy {
                         Text("照片仅暂存于本次拍摄中，请先导出或保存").font(.footnote)
                         HStack {
@@ -296,7 +471,7 @@ struct CameraScreen: View {
                     }
                     ShareLink(item: Image(uiImage: image), preview: SharePreview("映光", image: Image(uiImage: image))) {
                         Label("分享照片", systemImage: "square.and.arrow.up")
-                    }.buttonStyle(.glassProminent).padding()
+                    }.buttonStyle(.glassProminent)
                 }.navigationTitle(camera.saved ? "已存入照片" : "上张照片").navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("完成") { review = false } }
             }
@@ -324,13 +499,14 @@ struct CameraScreen: View {
             count = timer
             while count > 0 {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                count -= 1
+                withAnimation { count -= 1 }
             }
             guard phase == .active && !review && !settings && !Task.isCancelled else { return }
             camera.shoot()
-            blink = true
+            shots += 1
+            flash = true
             try? await Task.sleep(for: .milliseconds(110))
-            blink = false
+            flash = false
         }
     }
 }
@@ -348,25 +524,33 @@ struct Overlay: View {
     let plan: Plan
     let grid: Bool
     let guides: Bool
-    let crop: Bool
+    let ai: Bool
+    let roll: Double?
+    let level: Bool
     var body: some View {
         Canvas { ctx, size in
             let w = size.width, h = size.height
             func rect(_ r: CGRect) -> CGRect { r.applying(CGAffineTransform(scaleX: w, y: h)) }
-            if crop && plan.crop.width < 1 {
+            // AI crop: what will be kept. Dim the rest and outline the frame.
+            let crop = ai ? plan.aiCrop : CGRect(x: 0, y: 0, width: 1, height: 1)
+            if crop.width < 1 {
+                let frame = rect(crop)
                 var border = Path(CGRect(origin: .zero, size: size))
-                border.addRect(rect(plan.crop))
-                ctx.fill(border, with: .color(.black.opacity(0.42)), style: FillStyle(eoFill: true))
+                border.addPath(Path(roundedRect: frame, cornerRadius: 14))
+                ctx.fill(border, with: .color(.black.opacity(0.46)), style: FillStyle(eoFill: true))
+                ctx.stroke(Path(roundedRect: frame, cornerRadius: 14), with: .color(.white.opacity(0.75)), lineWidth: 1)
             }
             if grid {
                 var lines = Path()
-                for n in [CGFloat(1)/3, CGFloat(2)/3] {
-                    lines.move(to: CGPoint(x: w*n, y: 0)); lines.addLine(to: CGPoint(x: w*n, y: h))
-                    lines.move(to: CGPoint(x: 0, y: h*n)); lines.addLine(to: CGPoint(x: w, y: h*n))
+                for n in [CGFloat(1) / 3, CGFloat(2) / 3] {
+                    lines.move(to: CGPoint(x: crop.minX * w + crop.width * w * n, y: crop.minY * h))
+                    lines.addLine(to: CGPoint(x: crop.minX * w + crop.width * w * n, y: crop.maxY * h))
+                    lines.move(to: CGPoint(x: crop.minX * w, y: crop.minY * h + crop.height * h * n))
+                    lines.addLine(to: CGPoint(x: crop.maxX * w, y: crop.minY * h + crop.height * h * n))
                 }
-                ctx.stroke(lines, with: .color(.white.opacity(0.38)), lineWidth: 0.6)
+                ctx.stroke(lines, with: .color(.white.opacity(0.35)), lineWidth: 0.6)
             }
-            if guides, let s = plan.subject, let target = plan.target {
+            if guides, let s = plan.subject {
                 let box = rect(s.box).insetBy(dx: -5, dy: -5)
                 var corners = Path()
                 for x in [box.minX, box.maxX] {
@@ -377,9 +561,22 @@ struct Overlay: View {
                     }
                 }
                 ctx.stroke(corners, with: .color(gold), lineWidth: 1.4)
-                if hypot(s.anchor.x - target.x, s.anchor.y - target.y) > 0.075 {
-                    let dot = CGRect(x: target.x*w - 9, y: target.y*h - 9, width: 18, height: 18)
-                    ctx.stroke(Path(ellipseIn: dot), with: .color(gold), lineWidth: 1.5)
+            }
+            // Level: shows the tilt that auto-straightening will remove (or that you should fix).
+            if let roll, abs(roll) < 0.14 {
+                let degrees = abs(roll) * 180 / .pi
+                let c = CGPoint(x: w / 2, y: h / 2)
+                let steady = degrees < 0.6
+                let color: Color = steady ? gold : .white.opacity(0.85)
+                var reference = Path()
+                reference.move(to: CGPoint(x: c.x - 70, y: c.y)); reference.addLine(to: CGPoint(x: c.x - 40, y: c.y))
+                reference.move(to: CGPoint(x: c.x + 40, y: c.y)); reference.addLine(to: CGPoint(x: c.x + 70, y: c.y))
+                ctx.stroke(reference, with: .color(color), lineWidth: 1.5)
+                if !steady {
+                    let a = CGFloat(-roll), dx = 36 * cos(a), dy = 36 * sin(a)
+                    var tilt = Path()
+                    tilt.move(to: CGPoint(x: c.x - dx, y: c.y - dy)); tilt.addLine(to: CGPoint(x: c.x + dx, y: c.y + dy))
+                    ctx.stroke(tilt, with: .color(level ? gold.opacity(0.8) : .white), lineWidth: 1.5)
                 }
             }
         }

@@ -1,6 +1,7 @@
 import CoreImage
 import ImageIO
 import UIKit
+import Vision
 
 struct Recipe {
     let look: Look
@@ -55,6 +56,18 @@ struct Recipe {
         return image.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
+    // Rotate about the centre and keep the largest upright rectangle of the same aspect.
+    static func level(_ image: CIImage, angle: CGFloat) -> CIImage {
+        let e = image.extent
+        let c = abs(cos(angle)), s = abs(sin(angle))
+        let k = min(e.width / (e.width * c + e.height * s), e.height / (e.width * s + e.height * c))
+        let turn = CGAffineTransform(translationX: e.midX, y: e.midY).rotated(by: angle).translatedBy(x: -e.midX, y: -e.midY)
+        let w = floor(e.width * k / 3) * 3, h = w * e.height / e.width
+        let rect = CGRect(x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h).integral
+        return image.clampedToExtent().transformed(by: turn).cropped(to: rect)
+            .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+    }
+
     func render(_ image: CIImage, final: Bool) -> CIImage {
         let e = image.extent
         let rect = CGRect(x: crop.minX * e.width, y: (1 - crop.maxY) * e.height,
@@ -101,6 +114,103 @@ struct SequenceInfo {
     let iso: Float
     let seconds: Float
     let allowCrop: Bool
+    // Device roll at the press, radians, clockwise positive. nil when the phone faces up or down.
+    let roll: Double?
+}
+
+// Portrait background blur. Masks are white where the picture should blur.
+enum Bokeh {
+    static func radius(_ aperture: Float, width: CGFloat) -> CGFloat {
+        width * 0.016 * CGFloat(2.8 / max(1.4, min(16, aperture)))
+    }
+
+    private static func fitted(_ mask: CIImage, to e: CGRect) -> CIImage {
+        let m = mask.extent
+        guard m.width > 0, m.height > 0 else { return mask }
+        return mask.transformed(by: CGAffineTransform(translationX: -m.minX, y: -m.minY))
+            .transformed(by: CGAffineTransform(scaleX: e.width / m.width, y: e.height / m.height))
+            .transformed(by: CGAffineTransform(translationX: e.minX, y: e.minY))
+    }
+    private static func scaled(_ image: CIImage, by a: CGFloat, plus b: CGFloat) -> CIImage {
+        let v = CIVector(x: a, y: 0, z: 0, w: 0)
+        return image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": v, "inputGVector": CIVector(x: 0, y: a, z: 0, w: 0), "inputBVector": CIVector(x: 0, y: 0, z: a, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0), "inputBiasVector": CIVector(x: b, y: b, z: b, w: 1)
+        ]).applyingFilter("CIColorClamp")
+    }
+    private static func blur(_ image: CIImage, mask: CIImage, aperture: Float) -> CIImage {
+        let e = image.extent
+        let soft = mask.clampedToExtent().applyingGaussianBlur(sigma: Double(e.width * 0.0025)).cropped(to: e)
+        return image.clampedToExtent().applyingFilter("CIMaskedVariableBlur", parameters: [
+            "inputMask": soft.clampedToExtent(), "inputRadius": radius(aperture, width: e.width)
+        ]).cropped(to: e)
+    }
+
+    // Viewfinder: the latest Vision person mask over a Gaussian blur. It lags fast movement slightly.
+    static func preview(_ image: CIImage, person: CGImage, aperture: Float) -> CIImage {
+        let e = image.extent
+        let mask = fitted(CIImage(cgImage: person), to: e)
+        let sigma = Double(radius(aperture, width: e.width) * 0.45)
+        let blurred = image.clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: e)
+        return image.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: blurred, kCIInputMaskImageKey: mask
+        ]).cropped(to: e)
+    }
+
+    // Still: the camera's portrait matte and depth when present, otherwise Vision segmentation.
+    // Depth grades the blur so the background gets softer with distance.
+    static func still(_ image: CIImage, bytes: Data, oriented: CGRect, prepare: (CIImage) -> CIImage,
+                      plan: Plan?, aperture: Float, context: CIContext) -> (CIImage, String) {
+        let e = image.extent
+        func aux(_ key: CIImageOption) -> CIImage? {
+            guard let a = CIImage(data: bytes, options: [key: true, .applyOrientationProperty: true]) else { return nil }
+            return prepare(fitted(a, to: oriented))
+        }
+        let matte = aux(.auxiliaryPortraitEffectsMatte)
+        let disparity = aux(.auxiliaryDisparity)
+        var depth: CIImage?
+        let focus = plan?.faces.first ?? plan?.subject?.box
+        if let d = disparity, let f = focus {
+            let rect = CGRect(x: f.minX * e.width, y: (1 - f.maxY) * e.height, width: f.width * e.width,
+                              height: f.height * e.height).insetBy(dx: f.width * e.width * 0.2, dy: f.height * e.height * 0.2)
+                .intersection(e)
+            if rect.width >= 2, rect.height >= 2 {
+                let average = d.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: rect)])
+                var px = [Float](repeating: 0, count: 4)
+                context.render(average, toBitmap: &px, rowBytes: 16, bounds: average.extent, format: .RGBAf, colorSpace: nil)
+                let near = px[0]
+                if near.isFinite && near > 0.01 {
+                    let a = 1 / (0.45 * near)
+                    depth = scaled(d, by: CGFloat(-a), plus: CGFloat(a * near))
+                }
+            }
+        }
+        var mask: CIImage?
+        var note = ""
+        if let m = matte {
+            let outside = scaled(m, by: -1, plus: 1)
+            if let depth {
+                mask = outside.applyingFilter("CIMultiplyCompositing", parameters: [
+                    kCIInputBackgroundImageKey: scaled(depth, by: 0.6, plus: 0.4)
+                ])
+                note = "人像 · 景深与人像蒙版"
+            } else { mask = outside; note = "人像 · 人像蒙版" }
+        } else if let depth {
+            mask = depth
+            note = "人像 · 景深"
+        } else if let plan, plan.people > 0, let cg = context.createCGImage(image, from: e) {
+            let person = VNGeneratePersonSegmentationRequest()
+            person.qualityLevel = .accurate
+            person.outputPixelFormat = kCVPixelFormatType_OneComponent8
+            let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+            if (try? handler.perform([person])) != nil, let buffer = person.results?.first?.pixelBuffer {
+                mask = scaled(fitted(CIImage(cvPixelBuffer: buffer), to: e), by: -1, plus: 1)
+                note = "人像 · 智能分割"
+            }
+        }
+        guard let mask else { return (image, "未取得景深，已存为普通照片") }
+        return (blur(image, mask: mask.cropped(to: e), aperture: aperture), note)
+    }
 }
 
 struct Developed {
@@ -110,6 +220,7 @@ struct Developed {
     let count: Int
     let fallback: Bool
     let blink: Bool
+    let note: String
 }
 
 final class Developer {
@@ -120,6 +231,13 @@ final class Developer {
         let bytes: Data
         let image: CIImage
         let plan: Plan?
+        let oriented: CGRect
+        let angle: CGFloat
+    }
+    private static func prepare(_ image: CIImage, mirror: Bool, angle: CGFloat) -> CIImage {
+        var x = mirror ? image.oriented(.upMirrored) : image
+        x = Recipe.portrait(x)
+        return angle == 0 ? x : Recipe.level(x, angle: angle)
     }
     private func matches(_ a: Plan, _ b: Plan) -> Bool {
         guard a.people == b.people, a.faces.count == b.faces.count else { return false }
@@ -173,37 +291,56 @@ final class Developer {
 
     func develop(_ frames: [Data], info: SequenceInfo) -> Developed {
         precondition(!frames.isEmpty)
+        // Straighten small accidental tilts (0.35° to 8°). Larger angles are left as intended.
+        var angle: CGFloat = 0
+        if info.options.level, let roll = info.roll, abs(roll) > 0.006, abs(roll) < 0.14 {
+            angle = CGFloat(info.mirror ? roll : -roll)
+        }
         let candidates: [Candidate] = frames.enumerated().compactMap { index, bytes in
-            guard var input = CIImage(data: bytes, options: [.applyOrientationProperty: true]) else { return nil }
-            if info.mirror { input = input.oriented(.upMirrored) }
-            let upright = Recipe.portrait(input)
+            guard let input = CIImage(data: bytes, options: [.applyOrientationProperty: true]) else { return nil }
+            let upright = Developer.prepare(input, mirror: info.mirror, angle: angle)
             let exif = input.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
             let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue
             let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.floatValue
             let analysis = autoreleasepool {
-                try? VisionGuide().read(upright, iso: iso ?? info.iso, seconds: duration ?? info.seconds, bias: 0, still: true)
+                try? VisionGuide().read(upright, iso: iso ?? info.iso, seconds: duration ?? info.seconds, bias: 0,
+                                        still: true, mode: info.options.mode)
             }
-            return Candidate(number: index+1, bytes: bytes, image: upright, plan: analysis)
+            return Candidate(number: index+1, bytes: bytes, image: upright, plan: analysis,
+                             oriented: input.extent, angle: angle)
         }
         guard !candidates.isEmpty else {
-            return Developed(photo: frames[0], original: frames[0], number: 1, count: frames.count, fallback: true, blink: false)
+            return Developed(photo: frames[0], original: frames[0], number: 1, count: frames.count, fallback: true,
+                             blink: false, note: "")
         }
         let chosen = best(candidates, preview: info.preview)
+        // AI crop: re-derived on the still and used only if it agrees with what the viewfinder showed.
         var trim = unit
-        if info.allowCrop, let still = chosen.plan, matches(info.preview,still),
-           still.people < 2, info.preview.crop.width < 1,
-           abs(still.crop.midX - info.preview.crop.midX) < 0.035,
-           abs(still.crop.midY - info.preview.crop.midY) < 0.035 {
-            trim = still.crop
+        if info.allowCrop, let still = chosen.plan, matches(info.preview, still) {
+            let now = still.aiCrop, shown = info.preview.aiCrop
+            if abs(now.midX - shown.midX) < 0.08, abs(now.midY - shown.midY) < 0.08, abs(now.width - shown.width) < 0.12 {
+                trim = now
+            }
         }
         var plan = chosen.plan ?? Plan()
         if chosen.plan == nil { plan.look = info.preview.look }
-        let recipe = Recipe(choice: info.options.look, plan: plan, trim: trim, grain: info.options.grain, final: true)
-        let photo = recipe.render(chosen.image, final: true)
+        var image = chosen.image
+        var note = angle == 0 ? "" : String(format: "已校平 %.1f°", Double(abs(angle)) * 180 / .pi)
+        if info.options.mode == .portrait {
+            let mirror = info.mirror, turn = chosen.angle
+            let result = Bokeh.still(image, bytes: chosen.bytes, oriented: chosen.oriented,
+                                     prepare: { Developer.prepare($0, mirror: mirror, angle: turn) },
+                                     plan: chosen.plan, aperture: info.options.aperture, context: context)
+            image = result.0
+            note = note.isEmpty ? result.1 : result.1 + " · " + note
+        }
+        let recipe = Recipe(choice: info.options.look, plan: plan, trim: trim,
+                            grain: info.options.grain && info.options.mode == .photo, final: true)
+        let photo = recipe.render(image, final: true)
         let result = context.jpegRepresentation(of: photo, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [
             CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.96
         ])
         return Developed(photo: result ?? chosen.bytes, original: chosen.bytes, number: chosen.number,
-                         count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3)
+                         count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3, note: note)
     }
 }

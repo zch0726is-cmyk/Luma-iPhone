@@ -38,6 +38,48 @@ for i in 0...80 {
 precondition(trimmed > 0)
 print("Director passed, \(trimmed) of 6561 cases adjusted.")
 
+// AI framing.
+let unit = Framer.unit
+let lenses: [CGFloat] = [0.5, 1, 2, 5]
+var framed = 0
+for i in 0...40 {
+    for j in 0...40 {
+        let face = CGRect(x: 0.05 + CGFloat(i) * 0.02, y: 0.05 + CGFloat(j) * 0.015, width: 0.08, height: 0.08)
+        for mode in Mode.allCases {
+            var reading = Reading(people: 1, subject: Subject(box: face, face: true), faces: [face])
+            reading.mode = mode
+            guard let f = Framer.ideal(reading) else { preconditionFailure("framing") }
+            precondition(abs(f.view.width - f.view.height) < 1e-6)
+            let c = Framer.fit(f.view, keep: f.keep, minimum: 0.7)
+            precondition(c.minX >= -1e-9 && c.minY >= -1e-9 && c.maxX <= 1 + 1e-9 && c.maxY <= 1 + 1e-9)
+            precondition(c.width >= 0.7 && abs(c.width - c.height) < 1e-6)
+            precondition(c.insetBy(dx: -1e-9, dy: -1e-9).contains(face.intersection(unit)), "crop keeps the face")
+            let z = Framer.zoom(for: f, current: 1, range: 0.5...10, lenses: lenses)
+            precondition(z >= 0.5 && z <= 10)
+            // Zooming in around the centre must not push the face out.
+            let half = 0.5 / z
+            precondition(face.minX >= 0.5 - half - 0.035 && face.maxX <= 0.5 + half + 0.035)
+            if c.width < 1 || z != 1 { framed += 1 }
+        }
+    }
+}
+precondition(framed > 0)
+let small = CGRect(x: 0.46, y: 0.30, width: 0.06, height: 0.06)
+var portraitReading = Reading(people: 1, subject: Subject(box: small, face: true), faces: [small])
+portraitReading.mode = .portrait
+let pf = Framer.ideal(portraitReading)!
+precondition(pf.label == "肖像特写" && Framer.zoom(for: pf, current: 1, range: 0.5...10, lenses: lenses) > 1.8)
+let halfBody = Framer.ideal(Reading(people: 1, subject: Subject(box: small, face: true), faces: [small]))!
+precondition(halfBody.label == "半身" && halfBody.view.height < 1)
+let crowd = [CGRect(x: 0.02, y: 0.3, width: 0.1, height: 0.1), CGRect(x: 0.85, y: 0.32, width: 0.1, height: 0.1)]
+let g = Framer.ideal(Reading(people: 2, faces: crowd))!
+precondition(g.label == "合影" && g.view.width > 1)
+precondition(Framer.zoom(for: g, current: 1, range: 0.5...10, lenses: lenses) < 1)
+let walker = Subject(box: small, face: true, keep: CGRect(x: 0.40, y: 0.30, width: 0.18, height: 0.55), feet: true)
+precondition(Framer.ideal(Reading(people: 1, subject: walker, faces: [small]))?.label == "全身")
+precondition(Framer.fit(CGRect(x: -0.2, y: -0.2, width: 1.4, height: 1.4), keep: small, minimum: 0.7) == unit)
+print("AI framing passed, \(framed) of 3362 placements zoom or crop.")
+
 var pixels = [UInt8](repeating: 252, count: 144 * 192 * 4)
 for y in 48..<144 {
     for x in 36..<108 {

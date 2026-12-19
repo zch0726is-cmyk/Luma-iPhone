@@ -8,6 +8,106 @@ enum Look: String, CaseIterable, Identifiable {
     var title: String { String(rawValue.prefix(2)) }
 }
 
+enum Mode: String, CaseIterable, Identifiable {
+    case photo = "拍照", portrait = "人像"
+    var id: String { rawValue }
+}
+
+// What the AI wants the picture to be. Coordinates are the current portrait viewfinder,
+// top-left origin; a 3:4 view of the 3:4 frame is square in these units and may reach past 0...1.
+struct Framing {
+    var view: CGRect
+    var keep: CGRect
+    var label: String
+}
+
+enum Framer {
+    static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    private static func side(_ x: CGFloat) -> CGFloat {
+        abs(x - 0.5) < 0.12 ? 0.5 : (x < 0.5 ? 1.0 / 3 : 2.0 / 3)
+    }
+    private static func place(_ anchor: CGPoint, at t: CGPoint, size: CGFloat) -> CGRect {
+        let s = min(1.9, max(0.22, size))
+        return CGRect(x: anchor.x - t.x * s, y: anchor.y - t.y * s, width: s, height: s)
+    }
+
+    // Shot types follow common portrait practice: head-and-shoulders for portrait mode,
+    // half-length when only the upper body is visible, full length with room under the feet,
+    // a loose group with every face clear of the edges, and objects at about 60% of the frame.
+    static func ideal(_ r: Reading) -> Framing? {
+        let faces = r.faces
+        if faces.count >= 2 {
+            let u = faces.reduce(CGRect.null) { $0.union($1) }
+            let fw = faces.map { $0.width }.max() ?? 0.1
+            let fh = faces.map { $0.height }.max() ?? 0.1
+            let keep = CGRect(x: u.minX - fw * 0.8, y: u.minY - fh * 0.6,
+                              width: u.width + fw * 1.6, height: u.height + fh * 2.6)
+            let size = max(keep.width, keep.height) / 0.86
+            let view = place(CGPoint(x: u.midX, y: u.midY), at: CGPoint(x: 0.5, y: 0.40), size: size)
+            return Framing(view: view, keep: keep, label: "合影")
+        }
+        guard let s = r.subject else { return nil }
+        if s.face {
+            let face = s.box
+            let body = (s.keep ?? face).union(face)
+            let x = side(face.midX)
+            if r.mode == .portrait {
+                let keep = face.insetBy(dx: -face.width * 0.45, dy: -face.height * 0.35)
+                let view = place(CGPoint(x: face.midX, y: face.midY), at: CGPoint(x: x, y: 0.36), size: face.height / 0.21)
+                return Framing(view: view, keep: keep, label: "肖像特写")
+            }
+            if s.feet && body.height > face.height * 2.6 {
+                let top = face.minY - face.height * 0.35, bottom = body.maxY + face.height * 0.25
+                let size = min(1.9, max(0.22, (bottom - top) / 0.84))
+                let view = CGRect(x: body.midX - side(body.midX) * size, y: top - size * 0.07, width: size, height: size)
+                let keep = CGRect(x: body.minX - 0.02, y: top, width: body.width + 0.04, height: bottom - top)
+                return Framing(view: view, keep: keep, label: "全身")
+            }
+            let keep = body.insetBy(dx: -face.width * 0.3, dy: -face.height * 0.3)
+            let view = place(CGPoint(x: face.midX, y: face.midY), at: CGPoint(x: x, y: 0.30), size: face.height / 0.13)
+            return Framing(view: view, keep: keep, label: "半身")
+        }
+        let b = s.box
+        let keep = b.insetBy(dx: -b.width * 0.06, dy: -b.height * 0.06)
+        let view = place(CGPoint(x: b.midX, y: b.midY), at: CGPoint(x: side(b.midX), y: 0.5),
+                         size: max(b.width, b.height) / 0.62)
+        return Framing(view: view, keep: keep, label: "主体")
+    }
+
+    // The crop that gets as close to the view as the frame allows. Keeps every side at least
+    // `minimum`, keeps the protected area inside, and does not bother with trims under 5%.
+    static func fit(_ v: CGRect, keep: CGRect, minimum: CGFloat) -> CGRect {
+        let k = keep.intersection(unit)
+        let need = k.isNull ? 0 : max(k.width, k.height) + 0.02
+        let s = min(1, max(minimum, v.width, need))
+        if s > 0.95 { return unit }
+        var x = v.midX - s / 2, y = v.midY - s / 2
+        if !k.isNull {
+            x = max(min(x, k.minX - 0.01), k.maxX + 0.01 - s)
+            y = max(min(y, k.minY - 0.01), k.maxY + 0.01 - s)
+        }
+        x = min(max(0, x), 1 - s)
+        y = min(max(0, y), 1 - s)
+        return CGRect(x: x, y: y, width: s, height: s)
+    }
+
+    // Zoom (display units) that best realises the view. The zoom is centred, so it is held back
+    // whenever going further would push the protected area out of the frame.
+    static func zoom(for f: Framing, current: CGFloat, range: ClosedRange<CGFloat>, lenses: [CGFloat]) -> CGFloat {
+        var target = current / max(0.05, f.view.height)
+        let k = f.keep
+        let reach = max(abs(k.minX - 0.5), abs(k.maxX - 0.5), abs(k.minY - 0.5), abs(k.maxY - 0.5))
+        var limit = range.upperBound
+        if reach > 0.02 { limit = min(limit, max(current, current * 0.5 / (reach + 0.03))) }
+        target = min(limit, max(range.lowerBound, target))
+        // Prefer a native lens when it is close: optical quality beats an exact match.
+        if let lens = lenses.min(by: { abs($0 / target - 1) < abs($1 / target - 1) }),
+           abs(lens / target - 1) < 0.12, lens >= range.lowerBound, lens <= limit { target = lens }
+        return target
+    }
+}
+
 struct Subject {
     // Coordinates use the portrait viewfinder's top-left origin. All values in 0...1.
     var box: CGRect
@@ -34,6 +134,9 @@ struct Reading {
     // Stills only. Lowest eye openness among faces (0 closed, 1 open) and subject sharpness.
     var eyes: Float?
     var sharp: Float?
+    var mode = Mode.photo
+    // Live portrait preview: person mask from Vision, same geometry as the frame.
+    var mask: CGImage?
 }
 
 struct Plan {
@@ -60,9 +163,18 @@ struct Plan {
     var direction = "让主体进入画面"
     var poses = ["留一点环境，交代故事发生的地方"]
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+    var framing: Framing?
+    var mask: CGImage?
+    // The crop used when AI framing is on: the AI view, limited to what the frame holds.
+    var aiCrop: CGRect {
+        guard let f = framing, !moving else { return crop }
+        return Framer.fit(f.view, keep: f.keep, minimum: 0.7)
+    }
 
     static func make(_ r: Reading) -> Plan {
         var p = Plan()
+        p.framing = Framer.ideal(r)
+        p.mask = r.mask
         p.light = r.photometry
         p.faces = r.faces
         p.quality = r.quality
@@ -167,6 +279,14 @@ struct Stabilizer {
         live = next
         if old.light != nil {
             live.ev = old.ev + (next.ev - old.ev) * (abs(next.ev - old.ev) > 0.4 ? 0.68 : 0.35)
+        }
+        // Ease the AI framing so zoom and crop do not chase every detection jitter.
+        if let was = old.framing, var now = live.framing, was.label == now.label {
+            let k: CGFloat = 0.4
+            let v = now.view, w = was.view
+            now.view = CGRect(x: w.minX + (v.minX - w.minX) * k, y: w.minY + (v.minY - w.minY) * k,
+                              width: w.width + (v.width - w.width) * k, height: w.height + (v.height - w.height) * k)
+            live.framing = now
         }
         if count < 2 && old.scene != "取景" {
             live.scene = old.scene
