@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreMotion
 import CoreImage
 import UIKit
 import Photos
@@ -69,11 +70,17 @@ final class Capture: NSObject, ObservableObject {
         let started: Double
         let limit: Int
         let zoom: CGFloat
-        var id: Int64 = -1
-        var frames = [Data]()
+        var ids: [Int64] = []
+        var outstanding = Set<Int64>()
+        var frames = [Int64: Data]()
         var tries = 0
+        var stopped = false
+        // Later frames only count while the scene can still be the same moment.
+        var window: Double { 0.5 + 0.45 * Double(limit - 1) }
     }
     private var pending: Burst?
+    private var responsive = false
+    private let motion = CMMotionManager()
     private var manualUntil = 0.0
     private var requested = false
     private var tokens: [NSObjectProtocol] = []
@@ -99,6 +106,7 @@ final class Capture: NSObject, ObservableObject {
         queue.async {
             self.requested = active
             if !active {
+                if self.motion.isGyroActive { self.motion.stopGyroUpdates() }
                 if self.session.isRunning { self.session.stopRunning() }
                 self.resetGuide()
                 return
@@ -118,6 +126,10 @@ final class Capture: NSObject, ObservableObject {
         do {
             if input == nil { try configure(front: false) }
             if !session.isRunning { session.startRunning() }
+            if motion.isGyroAvailable && !motion.isGyroActive {
+                motion.gyroUpdateInterval = 1.0 / 60
+                motion.startGyroUpdates()
+            }
             guard session.isRunning else { throw Failure.configuration }
             DispatchQueue.main.async { self.problem = nil; self.ready = true }
         } catch { report("无法启动相机，请在有摄像头的 iPhone 上重试") }
@@ -167,6 +179,11 @@ final class Capture: NSObject, ObservableObject {
         }
         input = newInput
         photo.maxPhotoQualityPrioritization = .quality
+        // Zero shutter lag takes the frame from the moment of the press, not after the delay.
+        // Responsive capture lets the next best-shot frame start while the previous one processes.
+        if photo.isZeroShutterLagSupported { photo.isZeroShutterLagEnabled = true }
+        if photo.isResponsiveCaptureSupported { photo.isResponsiveCaptureEnabled = true }
+        responsive = photo.isResponsiveCaptureEnabled
         let dimensions = d.activeFormat.supportedMaxPhotoDimensions
         let sizes = dimensions.sorted { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
         if let size = sizes.filter({ Int($0.width) * Int($0.height) <= 25_000_000 }).last ?? sizes.first {
@@ -295,8 +312,12 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
             nextAnalysis = now + (hot ? 1.2 : (plan.moving ? 0.23 : 0.36))
             let token = generation, reader = guide
             let iso = d.iso, seconds = Float(d.exposureDuration.seconds)
+            // Effective offset of this frame from the device's own exposure: the bias we set plus
+            // whatever is still settling. Lets the meter compute an absolute target.
+            let offset = d.exposureTargetOffset
+            let bias = min(2, max(-2, d.exposureTargetBias + (offset.isFinite ? offset : 0)))
             analysis.async {
-                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds) }
+                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds, bias: bias) }
                 self.queue.async {
                     self.reading = false
                     guard token == self.generation, self.requested else { return }
@@ -348,9 +369,33 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 && !ProcessInfo.processInfo.isLowPowerModeEnabled
             let info = SequenceInfo(preview: p, options: opts, mirror: d.position == .front, iso: d.iso,
                                     seconds: seconds, allowCrop: opts.crop && fresh && !p.moving && now > self.manualUntil)
-            self.pending = Burst(info: info, started: now, limit: canPair ? 2 : 1, zoom: d.videoZoomFactor)
-            self.requestFrame()
+            // Groups blink more: with three or more people take a third frame.
+            let crowd = max(p.people, p.faces.count) >= 3
+            let limit = canPair ? (crowd ? 3 : 2) : 1
+            // Slow shutter on a still scene: wait (briefly) for the hands to settle after the press.
+            let steady = !p.moving && limit == 1 && !opts.flash && seconds >= 1.0 / 30
+            self.whenSteady(until: steady ? now + 0.45 : now) {
+                guard self.session.isRunning, let d = self.input?.device else { self.failed(); return }
+                self.pending = Burst(info: info, started: CACurrentMediaTime(), limit: limit, zoom: d.videoZoomFactor)
+                self.requestFrame()
+            }
         }
+    }
+
+    private func whenSteady(until deadline: Double, _ go: @escaping () -> Void) {
+        let spin = motion.gyroData.map { r -> Double in
+            let v = r.rotationRate
+            return (v.x * v.x + v.y * v.y + v.z * v.z).squareRoot()
+        } ?? 0
+        if spin < 0.045 || CACurrentMediaTime() >= deadline { go(); return }
+        queue.asyncAfter(deadline: .now() + 0.016) { self.whenSteady(until: deadline, go) }
+    }
+
+    private func canContinue(_ shot: Burst) -> Bool {
+        guard !shot.stopped, shot.tries < shot.limit, requested, session.isRunning, !session.isInterrupted,
+              CACurrentMediaTime() - shot.started < shot.window,
+              let d = input?.device, abs(shot.zoom - d.videoZoomFactor) < 0.04 else { return false }
+        return ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func requestFrame() {
@@ -359,7 +404,8 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         spec.maxPhotoDimensions = photo.maxPhotoDimensions
         spec.photoQualityPrioritization = shot.info.preview.moving && shot.info.preview.light?.dark == 0 ? .balanced : .quality
         if shot.info.options.flash && photo.supportedFlashModes.contains(.auto) { spec.flashMode = .auto }
-        shot.id = spec.uniqueID
+        shot.ids.append(spec.uniqueID)
+        shot.outstanding.insert(spec.uniqueID)
         shot.tries += 1
         pending = shot
         photo.capturePhoto(with: spec, delegate: self)
@@ -373,29 +419,43 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         guard error == nil, let bytes = photo.fileDataRepresentation() else { return }
         let id = photo.resolvedSettings.uniqueID
         queue.async {
-            guard self.pending?.id == id else { return }
-            self.pending?.frames.append(bytes)
+            guard self.pending?.outstanding.contains(id) == true else { return }
+            self.pending?.frames[id] = bytes
+        }
+    }
+
+    // Shutter has fired. With responsive capture the next frame can start right away.
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        let id = resolvedSettings.uniqueID
+        queue.async {
+            guard self.responsive, let shot = self.pending, shot.ids.last == id, self.canContinue(shot) else { return }
+            self.requestFrame()
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let id = resolvedSettings.uniqueID
         queue.async {
-            guard let shot = self.pending, shot.id == id else { return }
-            if error == nil, shot.tries < shot.limit, self.requested, self.session.isRunning,
-               !self.session.isInterrupted, CACurrentMediaTime() - shot.started < 0.85,
-               let d = self.input?.device, abs(shot.zoom - d.videoZoomFactor) < 0.04,
-               ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue {
+            guard var shot = self.pending, shot.outstanding.contains(id) else { return }
+            shot.outstanding.remove(id)
+            if error != nil { shot.stopped = true }
+            self.pending = shot
+            if !self.responsive && self.canContinue(shot) {
                 self.requestFrame()
                 return
             }
+            guard shot.outstanding.isEmpty else { return }
             self.pending = nil
-            guard !shot.frames.isEmpty else { self.failed(); return }
+            let frames = shot.ids.compactMap { shot.frames[$0] }
+            guard !frames.isEmpty else { self.failed(); return }
             self.processor.async {
-                let chosen = autoreleasepool { self.developer.develop(shot.frames, info: shot.info) }
+                let chosen = autoreleasepool { self.developer.develop(frames, info: shot.info) }
                 DispatchQueue.main.async {
                     self.last = chosen.photo
-                    self.lastSelection = chosen.count == 2 ? "两张优选 · 第\(chosen.number)张" : "单张拍摄"
+                    let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
+                    var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
+                    if chosen.blink { label += " · 可能有人闭眼" }
+                    self.lastSelection = label
                     self.saved = false
                     let backup = shot.info.options.original && !chosen.fallback ? chosen.original : nil
                     self.save(chosen.photo, original: backup, fallback: chosen.fallback)

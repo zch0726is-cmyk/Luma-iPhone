@@ -13,8 +13,10 @@ final class VisionGuide {
     private var previous: [UInt8]?
     private var lastAnchor: CGPoint?
 
-    func read(_ frame: CIImage, iso: Float = 0, seconds: Float = 0, still: Bool = false) throws -> Plan {
-        let scale = min(1, 640 / frame.extent.height)
+    // bias: EV offset the live frame was exposed with relative to the device's auto exposure.
+    func read(_ frame: CIImage, iso: Float = 0, seconds: Float = 0, bias: Float = 0, still: Bool = false) throws -> Plan {
+        // Stills are analysed larger so eye landmarks and edge detail are measurable on small faces.
+        let scale = min(1, (still ? 1600 : 640) / frame.extent.height)
         let small = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let image = context.createCGImage(small, from: small.extent) else { throw Failure.noFrame }
         var r = Reading()
@@ -28,13 +30,18 @@ final class VisionGuide {
         let boxes = (faces.results ?? []).filter { $0.confidence > 0.5 }.map { screen($0.boundingBox) }.sorted { $0.width > $1.width }
         r.faces = boxes
         if still && !boxes.isEmpty {
+            let confident = (faces.results ?? []).filter { $0.confidence > 0.5 }
             let quality = VNDetectFaceCaptureQualityRequest()
-            quality.inputFaceObservations = (faces.results ?? []).filter { $0.confidence > 0.5 }
+            quality.inputFaceObservations = confident
             try? handler.perform([quality])
             let values: [Float] = (quality.results ?? []).compactMap { $0.faceCaptureQuality }
             if values.count == boxes.count, let lowest = values.min() {
                 r.quality = 0.6 * values.reduce(Float(0), +) / Float(values.count) + 0.4 * lowest
             }
+            let marks = VNDetectFaceLandmarksRequest()
+            marks.inputFaceObservations = confident
+            try? handler.perform([marks])
+            r.eyes = eyeOpenness(marks.results ?? [], width: CGFloat(image.width), height: CGFloat(image.height))
         }
         let poses = (body.results ?? []).filter { $0.confidence > 0.25 }
         r.people = max(boxes.count, poses.count)
@@ -99,15 +106,72 @@ final class VisionGuide {
                 motion = max(motion, min(1, Float(hypot(a.x-b.x, a.y-b.y)) * 9))
             }
         }
+        if still { r.sharp = sharpness(image, boxes: areas) }
         previous = pixels
         lastAnchor = r.subject?.anchor
         let stats = lmMeasure(pixels, Int32(w), Int32(h), regions, Int32(regions.count),
-                              boxes.isEmpty ? 0 : 1, iso, seconds, motion)
+                              boxes.isEmpty ? 0 : 1, iso, seconds, motion, still ? 0 : bias)
         r.photometry = stats
         r.light = Double(stats.mean)
         r.highlights = Double(stats.nearWhite)
         r.warm = stats.warmth > 0.09
         return stabilizer.feed(r)
+    }
+
+    // Eye contour height over width in pixels: about 0.3 open, under 0.12 closed.
+    // Returns the lowest openness among faces large enough to judge, so one blink counts.
+    private func eyeOpenness(_ faces: [VNFaceObservation], width: CGFloat, height: CGFloat) -> Float? {
+        var lowest: Float?
+        for face in faces {
+            let box = face.boundingBox
+            guard box.width * width >= 56, let marks = face.landmarks else { continue }
+            if let yaw = face.yaw?.doubleValue, abs(yaw) > 0.6 { continue }
+            var sum: CGFloat = 0, count: CGFloat = 0
+            for eye in [marks.leftEye, marks.rightEye].compactMap({ $0 }) {
+                let points = eye.normalizedPoints
+                guard points.count >= 6 else { continue }
+                let xs = points.map { $0.x }, ys = points.map { $0.y }
+                guard let x0 = xs.min(), let x1 = xs.max(), let y0 = ys.min(), let y1 = ys.max() else { continue }
+                let w = (x1 - x0) * box.width * width, h = (y1 - y0) * box.height * height
+                guard w >= 8 else { continue }
+                sum += h / w
+                count += 1
+            }
+            guard count > 0 else { continue }
+            let open = Float(min(1, max(0, (sum / count - 0.12) / 0.14)))
+            lowest = min(lowest ?? 1, open)
+        }
+        return lowest
+    }
+
+    // Full-resolution edge crispness of the faces (or the subject). The softest face decides.
+    private func sharpness(_ image: CGImage, boxes: [CGRect]) -> Float? {
+        let size = CGSize(width: image.width, height: image.height)
+        let bounds = CGRect(origin: .zero, size: size)
+        var values: [Float] = []
+        for box in boxes.prefix(3) {
+            let r = box.insetBy(dx: -box.width * 0.08, dy: -box.height * 0.08)
+            let rect = CGRect(x: r.minX * size.width, y: r.minY * size.height,
+                              width: r.width * size.width, height: r.height * size.height).integral.intersection(bounds)
+            guard rect.width >= 24, rect.height >= 24, let crop = image.cropping(to: rect) else { continue }
+            let factor = min(1, 288 / rect.width)
+            let w = max(8, Int(rect.width * factor)), h = max(8, Int(rect.height * factor))
+            var pixels = [UInt8](repeating: 0, count: w * h * 4)
+            let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+                guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                      let bitmap = CGContext(data: bytes.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                            bytesPerRow: w * 4, space: space,
+                            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+                else { return false }
+                bitmap.interpolationQuality = .medium
+                bitmap.draw(crop, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+                return true
+            }
+            guard drawn else { continue }
+            let value = lmSharp(pixels, Int32(w), Int32(h))
+            if value >= 0 { values.append(value) }
+        }
+        return values.min()
     }
 }
 enum Failure: Error { case noFrame, noDevice, configuration }

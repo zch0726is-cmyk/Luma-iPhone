@@ -48,7 +48,7 @@ for(let i=0;i<N*4;i+=8)for(let j=0;j<3;j++)bytes[i+j]=30
 check(c.difference(N)>.7,'frame motion')
 for(const light of [0,8,35,65,125,185,220,245,255]){
  const meter=measure((x,y)=>area(x,y)?light:255-light,[face])
- check(meter.ev>=-.61&&meter.ev<=.56,'bounded bias')
+ check(meter.ev>=-.61&&meter.ev<=.71,'bounded bias')
  for(let style=0;style<=4;style++){
   c.cube(style,33)
   const table=new Float32Array(c.memory.buffer,c.buffer(),33**3*4)

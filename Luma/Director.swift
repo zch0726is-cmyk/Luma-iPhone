@@ -31,12 +31,17 @@ struct Reading {
     var photometry: LMLight?
     var faces: [CGRect] = []
     var quality: Float?
+    // Stills only. Lowest eye openness among faces (0 closed, 1 open) and subject sharpness.
+    var eyes: Float?
+    var sharp: Float?
 }
 
 struct Plan {
     var light: LMLight?
     var faces: [CGRect] = []
     var quality: Float?
+    var eyes: Float?
+    var sharp: Float?
     var people = 0
     var moving: Bool { (light?.motion ?? 0) > 0.54 }
     var advice: String {
@@ -61,6 +66,8 @@ struct Plan {
         p.light = r.photometry
         p.faces = r.faces
         p.quality = r.quality
+        p.eyes = r.eyes
+        p.sharp = r.sharp
         p.people = r.people
         let dark = r.photometry.map { $0.dark != 0 } ?? (r.light < 0.23)
         let sky = ["sea", "lake", "sky", "beach", "mountain", "water", "landscape", "forest", "plant", "flower"].contains { r.labels.contains($0) }

@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
+xcrun clang -O2 -Wall -Wextra -Werror Tests/light-check.c -o build/light-check && build/light-check
 xcrun swiftc -import-objc-header Luma/Light.h Luma/Director.swift Tests/main.swift -o build/check-director && build/check-director &
 checks=$!
 xcodebuild -quiet -project Luma.xcodeproj -scheme Luma -configuration Release \

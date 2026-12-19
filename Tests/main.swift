@@ -46,14 +46,19 @@ for y in 48..<144 {
     }
 }
 let region = LMRegion(x: 0.25, y: 0.25, w: 0.5, h: 0.5)
-let backlight = lmMeasure(pixels, 144, 192, [region], 1, 1, 60, 0.005, 0)
+let backlight = lmMeasure(pixels, 144, 192, [region], 1, 1, 60, 0.005, 0, 0)
 precondition(backlight.backlit == 1 && backlight.ev > 0 && backlight.fill > 0)
-precondition(lmMeasure(pixels, 144, 192, nil, 0, 0, 60, 0.005, 0).ev < 0)
+precondition(lmMeasure(pixels, 144, 192, nil, 0, 0, 60, 0.005, 0, 0).ev < 0)
 var moving = backlight
 moving.motion = 0.9
 let fast = Plan.make(Reading(people: 1, subject: portrait, photometry: moving, faces: [portrait.box]))
 precondition(fast.moving && fast.crop == full)
 precondition(lmRank(backlight, 0.8, 0) > lmRank(backlight, 0.45, 0))
+precondition(lmScore(backlight, 0.6, 0.9, 20, 0) > lmScore(backlight, 0.75, 0.1, 20, 0))
+let darker = lmMeasure(pixels, 144, 192, [region], 1, 1, 60, 0.005, 0, -0.5)
+precondition(darker.ev <= backlight.ev)
+let eyed = Plan.make(Reading(people: 1, subject: portrait, eyes: 0.2, sharp: 14))
+precondition(eyed.eyes == 0.2 && eyed.sharp == 14)
 var lut = [Float](repeating: 0, count: 17*17*17*4)
 lmCube(backlight, 1, 1, 17, &lut)
 precondition(lut.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })

@@ -109,6 +109,7 @@ struct Developed {
     let number: Int
     let count: Int
     let fallback: Bool
+    let blink: Bool
 }
 
 final class Developer {
@@ -137,19 +138,37 @@ final class Developer {
         return true
     }
 
+    // Frames that lost someone seen in the viewfinder drop out first. The rest must show the same
+    // layout as the earliest complete frame; among them, eyes open and crisp edges win.
+    // A later frame has to beat the current pick clearly, so ties keep the earlier moment.
     private func best(_ list: [Candidate], preview: Plan) -> Candidate {
         let first = list[0]
-        guard list.count == 2, let p = first.plan, let q = list[1].plan,
-              let a = p.light, let b = q.light else { return first }
-        if preview.faces.count > 0 {
-            if matches(preview,q) && p.faces.count < preview.faces.count { return list[1] }
-            if q.faces.count < preview.faces.count { return first }
+        guard list.count > 1 else { return first }
+        let complete = list.filter { c in
+            guard let p = c.plan, p.light != nil else { return false }
+            return preview.faces.isEmpty || p.faces.count >= preview.faces.count
         }
-        guard matches(p,q) else { return first }
-        let comparable = p.quality != nil && q.quality != nil
-        let left = lmRank(a, comparable ? (p.quality ?? -1) : -1, 0)
-        let right = lmRank(b, comparable ? (q.quality ?? -1) : -1, 0)
-        return right > left + 0.025 ? list[1] : first
+        guard let anchor = complete.first, let reference = anchor.plan else { return first }
+        let pool = complete.filter { c in
+            guard let p = c.plan else { return false }
+            return c.number == anchor.number || matches(reference, p)
+        }
+        guard pool.count > 1 else { return anchor }
+        let plans = pool.compactMap { $0.plan }
+        let quality = plans.allSatisfy { $0.quality != nil }
+        let eyes = plans.allSatisfy { $0.eyes != nil }
+        let sharp = plans.allSatisfy { $0.sharp != nil }
+        func score(_ c: Candidate) -> Float {
+            guard let p = c.plan, let light = p.light else { return -9 }
+            return lmScore(light, quality ? (p.quality ?? -1) : -1, eyes ? (p.eyes ?? -1) : -1,
+                           sharp ? (p.sharp ?? -1) : -1, 0)
+        }
+        var winner = pool[0], top = score(pool[0])
+        for c in pool.dropFirst() {
+            let value = score(c)
+            if value > top + 0.025 { winner = c; top = value }
+        }
+        return winner
     }
 
     func develop(_ frames: [Data], info: SequenceInfo) -> Developed {
@@ -162,12 +181,12 @@ final class Developer {
             let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue
             let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.floatValue
             let analysis = autoreleasepool {
-                try? VisionGuide().read(upright, iso: iso ?? info.iso, seconds: duration ?? info.seconds, still: true)
+                try? VisionGuide().read(upright, iso: iso ?? info.iso, seconds: duration ?? info.seconds, bias: 0, still: true)
             }
             return Candidate(number: index+1, bytes: bytes, image: upright, plan: analysis)
         }
         guard !candidates.isEmpty else {
-            return Developed(photo: frames[0], original: frames[0], number: 1, count: frames.count, fallback: true)
+            return Developed(photo: frames[0], original: frames[0], number: 1, count: frames.count, fallback: true, blink: false)
         }
         let chosen = best(candidates, preview: info.preview)
         var trim = unit
@@ -185,6 +204,6 @@ final class Developer {
             CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.96
         ])
         return Developed(photo: result ?? chosen.bytes, original: chosen.bytes, number: chosen.number,
-                         count: frames.count, fallback: result == nil)
+                         count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3)
     }
 }
