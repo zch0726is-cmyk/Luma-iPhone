@@ -1,0 +1,35 @@
+name: Build Luma
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  build:
+    if: github.event.repository.private && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ipa]'))
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check Swift and build for iPhone
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          bash verify.sh
+      - name: Save verified unsigned IPA on a private build branch
+        run: |
+          set -euo pipefail
+          cd build
+          shasum -a 256 Luma-unsigned.ipa | tee SHA256.txt
+          echo "$GITHUB_SHA" > source.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tree=$(for f in Luma-unsigned.ipa SHA256.txt source.txt; do
+            printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"
+          done | git mktree)
+          branch="ipa-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          commit=$(git commit-tree "$tree" -m "Unsigned iPhone build from $GITHUB_SHA")
+          git push origin "$commit:refs/heads/$branch"
+          echo "[Unsigned IPA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$branch/Luma-unsigned.ipa)" >> "$GITHUB_STEP_SUMMARY"
