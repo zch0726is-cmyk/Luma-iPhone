@@ -171,15 +171,22 @@ struct CameraScreen: View {
         }.buttonStyle(.plain).accessibilityHint("切换拍摄建议")
     }
 
+    private func zoomButton(_ factor: CGFloat) -> some View {
+        let selected = abs(factor - camera.meter.zoom) < 0.05
+        let number = String(format: factor.rounded() == factor ? "%.0f" : "%.1f", Double(factor))
+        let title = selected ? number + "×" : number
+        let tint: Color = selected ? gold : Color.white
+        let fill = Color.white.opacity(selected ? 0.16 : 0)
+        return Button { camera.zoom(factor) } label: {
+            Text(title).font(.footnote.bold()).foregroundStyle(tint)
+                .frame(width: 40, height: 36).background(fill, in: Capsule())
+        }
+    }
+
     private var zooms: some View {
         HStack(spacing: 0) {
             ForEach(camera.meter.lenses, id: \.self) { z in
-                let selected = abs(z - camera.meter.zoom) < 0.05
-                Button { camera.zoom(z) } label: {
-                    Text(z.formatted(.number.precision(.fractionLength(0...1))) + (selected ? "×" : ""))
-                        .font(.footnote.bold()).foregroundStyle(selected ? gold : .white)
-                        .frame(width: 40, height: 36).background(.white.opacity(selected ? 0.16 : 0), in: Capsule())
-                }
+                zoomButton(z)
             }
             if !camera.meter.lenses.contains(where: { abs($0 - camera.meter.zoom) < 0.05 }) {
                 Text(String(format: "%.1f×", camera.meter.zoom)).font(.footnote.bold()).foregroundStyle(gold).padding(.horizontal, 6)
