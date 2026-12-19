@@ -2,12 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
-xcrun swiftc -import-objc-header Luma/Light.h Luma/Director.swift Tests/main.swift -o build/check-director
-build/check-director
+xcrun swiftc -import-objc-header Luma/Light.h Luma/Director.swift Tests/main.swift -o build/check-director && build/check-director &
+checks=$!
 xcodebuild -quiet -project Luma.xcodeproj -scheme Luma -configuration Release \
   -destination 'generic/platform=iOS' -derivedDataPath "$PWD/build/DerivedData" \
   CODE_SIGNING_ALLOWED=NO build
 app="$PWD/build/DerivedData/Build/Products/Release-iphoneos/Luma.app"
+wait "$checks"
 test -f "$app/Luma"
 file "$app/Luma"
 xcrun lipo "$app/Luma" -verify_arch arm64

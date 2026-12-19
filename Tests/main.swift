@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 let portrait = Subject(box: CGRect(x: 0.50, y: 0.33, width: 0.22, height: 0.18), face: true, feet: true, armsDown: true)
 let p = Plan.make(Reading(people: 1, subject: portrait))
@@ -18,7 +19,9 @@ precondition(stabilizer.feed(Reading(light: 0.1)).look == .neon)
 var trimmed = 0
 for i in 0...80 {
     for j in 0...80 {
-        let box = CGRect(x: Double(i)/100, y: Double(j)/100, width: 0.2, height: 0.2)
+        let left = CGFloat(i) / 100
+        let top = CGFloat(j) / 100
+        let box = CGRect(x: left, y: top, width: 0.2, height: 0.2)
         let subject = Subject(box: box, face: true)
         let plan = Plan.make(Reading(people: 1, subject: subject))
         let r = plan.crop

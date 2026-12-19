@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 enum Look: String, CaseIterable, Identifiable {
     case auto = "自动", clear = "原色", amber = "琥珀 400", tide = "晴海 100"
