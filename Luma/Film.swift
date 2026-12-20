@@ -223,6 +223,7 @@ struct Developed {
     let fallback: Bool
     let blink: Bool
     let note: String
+    var taste: Float? = nil
 }
 
 final class Developer {
@@ -236,6 +237,17 @@ final class Developer {
         let oriented: CGRect
         let angle: CGFloat
     }
+    private static func taste(_ image: CIImage, crop: CGRect, context: CIContext) -> Float? {
+        let e = image.extent
+        let rect = CGRect(x: crop.minX * e.width, y: (1 - crop.maxY) * e.height,
+                          width: crop.width * e.width, height: crop.height * e.height).integral.intersection(e)
+        guard rect.width > 32, rect.height > 32 else { return nil }
+        let factor = min(1, 768 / max(rect.width, rect.height))
+        let small = image.cropped(to: rect).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+        guard let cg = context.createCGImage(small, from: small.extent) else { return nil }
+        return VisionGuide.aesthetic(cg)
+    }
+
     private static func prepare(_ image: CIImage, mirror: Bool, angle: CGFloat) -> CIImage {
         var x = mirror ? image.oriented(.upMirrored) : image
         x = Recipe.portrait(x)
@@ -278,10 +290,13 @@ final class Developer {
         let quality = plans.allSatisfy { $0.quality != nil }
         let eyes = plans.allSatisfy { $0.eyes != nil }
         let sharp = plans.allSatisfy { $0.sharp != nil }
+        let taste = plans.allSatisfy { $0.aesthetic != nil }
         func score(_ c: Candidate) -> Float {
             guard let p = c.plan, let light = p.light else { return -9 }
-            return lmScore(light, quality ? (p.quality ?? -1) : -1, eyes ? (p.eyes ?? -1) : -1,
-                           sharp ? (p.sharp ?? -1) : -1, 0)
+            let base = lmScore(light, quality ? (p.quality ?? -1) : -1, eyes ? (p.eyes ?? -1) : -1,
+                               sharp ? (p.sharp ?? -1) : -1, 0)
+            // Apple's aesthetics score breaks ties between frames that are equally sharp and open-eyed.
+            return base + (taste ? 0.3 * (p.aesthetic ?? 0) : 0)
         }
         var winner = pool[0], top = score(pool[0])
         for c in pool.dropFirst() {
@@ -324,6 +339,25 @@ final class Developer {
                 trim = now
             }
         }
+        // Second opinion on the crop from Apple's aesthetics model: the framing shown in the
+        // viewfinder stays unless a lighter crop or the full frame scores clearly higher.
+        var taste = chosen.plan?.aesthetic
+        var review = ""
+        if trim != unit {
+            let half = CGRect(x: trim.minX * 0.5, y: trim.minY * 0.5,
+                              width: trim.width + (1 - trim.width) * 0.5, height: trim.height + (1 - trim.height) * 0.5)
+            let options = [trim, half, unit]
+            let scores = options.map { Developer.taste(chosen.image, crop: $0, context: context) }
+            if let shown = scores[0] {
+                var pick = 0
+                for i in 1..<options.count {
+                    if let s = scores[i], s > (scores[pick] ?? -9) + (pick == 0 ? 0.04 : 0) { pick = i }
+                }
+                if pick != 0 { review = pick == 1 ? "审美复核：放宽裁切" : "审美复核：保留完整画面" }
+                trim = options[pick]
+                taste = scores[pick] ?? shown
+            }
+        }
         var plan = chosen.plan ?? Plan()
         if chosen.plan == nil { plan.look = info.preview.look }
         var image = chosen.image
@@ -343,6 +377,7 @@ final class Developer {
             CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.96
         ])
         return Developed(photo: result ?? chosen.bytes, original: chosen.bytes, number: chosen.number,
-                         count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3, note: note)
+                         count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3,
+                         note: review.isEmpty ? note : (note.isEmpty ? review : note + " · " + review), taste: taste)
     }
 }

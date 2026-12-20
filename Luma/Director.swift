@@ -158,6 +158,7 @@ struct Reading {
     // Stills only. Lowest eye openness among faces (0 closed, 1 open) and subject sharpness.
     var eyes: Float?
     var sharp: Float?
+    var aesthetic: Float?   // Apple's on-device aesthetics score, -1...1 (stills only)
     var mode = Mode.photo
     // Live portrait preview: person mask from Vision, same geometry as the frame.
     var mask: CGImage?
@@ -169,6 +170,7 @@ struct Plan {
     var quality: Float?
     var eyes: Float?
     var sharp: Float?
+    var aesthetic: Float?   // Apple's on-device aesthetics score, -1...1 (stills only)
     var people = 0
     var moving: Bool { (light?.motion ?? 0) > 0.54 }
     var advice: String {
@@ -204,6 +206,7 @@ struct Plan {
         p.quality = r.quality
         p.eyes = r.eyes
         p.sharp = r.sharp
+        p.aesthetic = r.aesthetic
         p.people = r.people
         let dark = r.photometry.map { $0.dark != 0 } ?? (r.light < 0.23)
         let sky = ["sea", "lake", "sky", "beach", "mountain", "water", "landscape", "forest", "plant", "flower"].contains { r.labels.contains($0) }
