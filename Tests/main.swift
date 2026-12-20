@@ -78,7 +78,7 @@ precondition(Framer.zoom(for: g, current: 1, range: 0.5...10, lenses: lenses) < 
 let walker = Subject(box: small, face: true, keep: CGRect(x: 0.40, y: 0.30, width: 0.18, height: 0.55), feet: true)
 precondition(Framer.ideal(Reading(people: 1, subject: walker, faces: [small]))?.label == "全身")
 precondition(Framer.fit(CGRect(x: -0.2, y: -0.2, width: 1.4, height: 1.4), keep: small, minimum: 0.7) == unit)
-print("AI framing passed, \(framed) of 3362 placements zoom or crop.")
+print("AI framing passed, \(framed) of \(41 * 41 * Mode.allCases.count) placements zoom or crop.")
 
 var pixels = [UInt8](repeating: 252, count: 144 * 192 * 4)
 for y in 48..<144 {
