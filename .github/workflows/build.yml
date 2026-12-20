@@ -1,13 +1,21 @@
 name: Build Luma
+# Pull request into main: build and run every check (shows on the PR).
+# Push to main (a merged PR): the same, then a GitHub Release with the unsigned IPA.
+# Manual run on any branch: the same, with the IPA saved on an ipa-* branch.
 on:
   workflow_dispatch:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 permissions:
   contents: write
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   build:
-    if: github.event.repository.private && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[ipa]'))
+    if: github.event.repository.private
     runs-on: macos-26
     timeout-minutes: 8
     steps:
@@ -18,7 +26,22 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           bash verify.sh
+      - name: Publish a GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(grep -m1 -o 'MARKETING_VERSION = [0-9.]*' Luma.xcodeproj/project.pbxproj | awk '{print $3}')
+          name="Luma-$version-unsigned.ipa"
+          cp build/Luma-unsigned.ipa "build/$name"
+          (cd build && shasum -a 256 "$name" > SHA256.txt)
+          git log -1 --format=%B > build/notes.txt
+          printf '\n未签名安装包，自行签名后安装。源码提交 %s\n' "$GITHUB_SHA" >> build/notes.txt
+          gh release create "v$version-build$GITHUB_RUN_NUMBER" "build/$name" build/SHA256.txt \
+            --target "$GITHUB_SHA" --title "映光 $version（构建 $GITHUB_RUN_NUMBER）" --notes-file build/notes.txt
       - name: Save verified unsigned IPA on a private build branch
+        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           cd build

@@ -1,5 +1,13 @@
 # 映光 Luma 0.7
 
+## 开发流程（GitHub）
+
+1. 每项改动在新分支上开发（命名为 luma-版本号-主题）。
+2. 推送后向 main 开拉取请求（PR）。Build Luma 会自动构建，并跑全部测试（C 引擎闭环检查、Swift 构图测试、iPhone 编译），结果显示在 PR 页面上。
+3. 需要看界面时，在提交说明里写上 [screens]，Screenshots 工作流会在 iPhone 17 Pro 模拟器上截图，结果存到 shots-* 分支。
+4. 检查通过后合并 PR。合并到 main 会自动发布一个 GitHub Release，附带未签名的 IPA（Luma-版本号-unsigned.ipa）和 SHA256，在 Releases 页面直接下载即可。
+5. 在任意分支上手动运行 Build Luma，IPA 会存到 ipa-* 分支，供未合并的版本试装。
+
 ## 0.7：使用体验
 
 - 拍完立刻可以拍下一张：快门只在取帧期间占用，AI 处理在后台按顺序进行（最多 3 张排队），缩略图下沿的细线表示仍在处理。
