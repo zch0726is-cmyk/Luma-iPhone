@@ -139,7 +139,7 @@ struct CameraScreen: View {
             } label: {
                 HStack(spacing: 7) {
                     Circle().fill(camera.meter.director == .ai ? Ink.mark : Ink.faint).frame(width: 5, height: 5)
-                    Text(aiTitle).font(.word(12)).tracking(2.5).lineLimit(1)
+                    Text(aiTitle).font(.word(12)).tracking(2.5).lineLimit(1).minimumScaleFactor(0.75)
                 }
                 .foregroundStyle(camera.meter.director == .ai ? Ink.text : Ink.dim)
                 .frame(minHeight: 44).contentShape(Rectangle())
@@ -580,7 +580,8 @@ struct Overlay: View {
                 }
                 ctx.stroke(lines, with: .color(ink.opacity(0.28)), lineWidth: 0.4)
             }
-            if guides, let s = plan.subject {
+            // Corner ticks mark a subject; a landscape frame has none worth marking.
+            if guides, let s = plan.subject, plan.framing?.zoomable ?? true {
                 let box = rect(s.box).insetBy(dx: -6, dy: -6)
                 var corners = Path()
                 for x in [box.minX, box.maxX] {
