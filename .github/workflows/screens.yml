@@ -53,6 +53,8 @@ jobs:
           shoot 4-settings -LumaMode photo -LumaSheet settings -introSeen YES
           shoot 5-review -LumaMode photo -LumaShoot YES -introSeen YES
           shoot 6-original -LumaMode photo -LumaShoot YES -LumaCompare YES -introSeen YES
+          shoot 7-import -LumaMode photo -LumaImport YES -introSeen YES
+          shoot 8-live -LumaMode photo -LumaLive YES -introSeen YES
           xcrun simctl list devices | grep "$dev" > shots/device.txt
       - name: Save screenshots on a private branch
         run: |
