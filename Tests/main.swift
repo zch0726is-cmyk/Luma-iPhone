@@ -151,3 +151,15 @@ for h in 11...89 {
     }
 }
 print("Scenic layout and protected subject checks passed: \(layouts)")
+
+precondition(Mode.photo.swiped(left: false) == .video)
+precondition(Mode.photo.swiped(left: true) == .portrait)
+precondition(Mode.raw.swiped(left: true) == .raw)
+precondition(Mode.video.swiped(left: false) == .video)
+precondition(Mode.allCases.filter { $0.supportsLive } == [.photo, .portrait])
+precondition(RecordingPhase.clock(3661.8) == "01:01:01")
+precondition(RecordingPhase.clock(.nan) == "00:00:00")
+precondition(RecordingPhase.clock(-1) == "00:00:00")
+precondition(RecordingPhase.paused.canStop && RecordingPhase.running.canStop)
+precondition(!RecordingPhase.starting.canStop && RecordingPhase.finishing.locked && !RecordingPhase.idle.locked)
+print("Capture mode, Live Photo eligibility and movie controls passed.")

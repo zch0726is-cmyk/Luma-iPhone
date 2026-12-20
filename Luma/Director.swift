@@ -9,7 +9,24 @@ enum Look: String, CaseIterable, Identifiable {
 }
 
 enum Mode: String, CaseIterable, Identifiable {
-    case photo = "拍照", portrait = "人像"
+    case video = "视频", photo = "拍照", portrait = "人像", raw = "RAW"
+
+    var supportsLive: Bool { self == .photo || self == .portrait }
+    func swiped(left: Bool) -> Mode {
+        let list = Mode.allCases
+        let i = list.firstIndex(of: self) ?? 1
+        return list[min(list.count - 1, max(0, i + (left ? 1 : -1)))]
+    }
+}
+
+enum RecordingPhase {
+    case idle, starting, running, paused, finishing
+    var locked: Bool { self != .idle }
+    var canStop: Bool { self == .running || self == .paused }
+    static func clock(_ elapsed: Double) -> String {
+        let t = elapsed.isFinite ? Int(min(359999, max(0, elapsed))) : 0
+        return String(format: "%02d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60)
+    }
     var id: String { rawValue }
 }
 

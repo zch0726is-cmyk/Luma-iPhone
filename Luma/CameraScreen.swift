@@ -19,7 +19,7 @@ struct LumaApp: App {
 
 // System tips (TipKit) instead of a custom intro: they follow the iOS look and show once.
 struct ModeTip: Tip {
-    var title: Text { Text("左右滑动切换人像") }
+    var title: Text { Text("滑动切换拍摄模式") }
     var message: Text? { Text("在取景器上左右滑动，或轻点下方的模式名。") }
     var image: Image? { Image(systemName: "hand.draw") }
 }
@@ -77,8 +77,10 @@ struct CameraScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var settings = false
     @State private var review = false
-    @State private var grid = false
-    @State private var guides = true
+    @AppStorage("LumaGridEnabled") private var grid = false
+    @AppStorage("LumaGuidesEnabled") private var guides = true
+    @State private var showEV = false
+    @State private var thumb: UIImage?
     @State private var pose = 0
     @State private var showTune = false
     @State private var adjustImport = false
@@ -102,7 +104,15 @@ struct CameraScreen: View {
     private let compareTip = CompareTip()
     private var plan: Plan { camera.meter.plan }
     private var portrait: Bool { camera.options.mode == .portrait }
-    private var enabled: Bool { camera.ready && !camera.busy && !editing && !settings && !review && !replace && phase == .active }
+    private var filming: Bool { camera.options.mode == .video }
+    private var rawMode: Bool { camera.options.mode == .raw }
+    private var lockedUI: Bool { camera.busy || camera.changing || camera.recording.locked || editing }
+    private var enabled: Bool {
+        if camera.recording.canStop { return true }
+        return camera.ready && !lockedUI && !camera.filesSaving && !settings && !review && !replace
+            && phase == .active && (!rawMode || camera.meter.rawName != nil)
+            && (camera.developing == 0 || (!rawMode && !filming && camera.developing < 3))
+    }
     private var settled: Bool {
         if let f = plan.framing, !f.zoomable {
             guard let line = f.line, let aim = f.aim else { return false }
@@ -112,19 +122,35 @@ struct CameraScreen: View {
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
+            let ratio: CGFloat = filming ? 9.0/16.0 : 3.0/4.0
+            let available = max(120, geo.size.height - (filming ? 190 : 240))
+            let w = min(geo.size.width, available * ratio)
             VStack(spacing: 0) {
-                header.frame(height: 52)
-                finder.frame(width: w, height: w * 4 / 3)
+                Group {
+                    if filming { videoHeader } else if rawMode { rawHeader } else { header }
+                }.frame(height: 52)
+                Spacer(minLength: 0)
+                finder.frame(width: w, height: w / ratio)
+                    .overlay(alignment: .bottom) {
+                        if filming { zoomControl.padding(.bottom, camera.meter.mic ? 8 : 56) }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 Spacer(minLength: 0)
-                Group { if portrait { apertureControl } else { zoomControl } }.frame(height: 50)
+                if !filming { Group { if portrait { apertureControl } else { zoomControl } }.frame(height: 50) }
                 modes.frame(height: 38)
                 controls.frame(height: 96).padding(.bottom, 4)
             }
         }
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
+        .onChange(of: camera.last) { _, data in thumb = data.flatMap { thumbnail($0) } }
+        .onChange(of: review) { _, opened in
+            if opened { camera.activate(false) }
+            else if phase == .active { camera.activate(true) }
+        }
+        .onChange(of: camera.recording) { _, state in
+            UIApplication.shared.isIdleTimerDisabled = state.locked
+        }
         .onCameraCaptureEvent(isEnabled: enabled) { event in
             if event.phase == .ended { shutter() }
         }
@@ -157,7 +183,7 @@ struct CameraScreen: View {
         }
         .onChange(of: phase) { _, newValue in
             if newValue != .active { cancelTimer() }
-            camera.activate(newValue == .active)
+            camera.activate(newValue == .active && !review)
         }
         .onChange(of: plan.scene) { _, _ in pose = 0 }
         .onChange(of: picked) { _, item in
@@ -180,7 +206,7 @@ struct CameraScreen: View {
                 }
             }
         }
-        .onChange(of: camera.options.mode) { _, _ in apertureOpen = false; modeTip.invalidate(reason: .actionPerformed) }
+        .onChange(of: camera.options.mode) { _, _ in apertureOpen = false; showTune = false; showEV = false; lastTap = nil; modeTip.invalidate(reason: .actionPerformed) }
         .sensoryFeedback(.selection, trigger: camera.options.mode)
         .sensoryFeedback(.impact(weight: .light), trigger: settled)
         .sensoryFeedback(.impact(weight: .medium), trigger: shots)
@@ -198,8 +224,8 @@ struct CameraScreen: View {
             player = nil
             comparing = false
         }) { reviewScreen.interactiveDismissDisabled(editing) }
-        .confirmationDialog("上张照片未保存，继续拍摄会替换它", isPresented: $replace, titleVisibility: .visible) {
-            Button("查看上张照片") { review = true }
+        .confirmationDialog("上一份作品尚未保存，继续拍摄将替换它", isPresented: $replace, titleVisibility: .visible) {
+            Button("查看上次拍摄") { review = true }
             Button("继续拍摄", role: .destructive) { startTimer() }
             Button("取消", role: .cancel) {}
         }
@@ -259,8 +285,97 @@ struct CameraScreen: View {
             }
         }
         .padding(.horizontal, 14)
-        .disabled(count > 0)
+        .disabled(count > 0 || camera.busy || camera.changing)
         .opacity(camera.fullscreen ? 0 : 1)
+    }
+
+    private var videoHeader: some View {
+        HStack(spacing: 8) {
+            Button { camera.toggleTorch() } label: {
+                Image(systemName: camera.meter.torchOn ? "flashlight.on.fill" : "flashlight.off.fill")
+                    .foregroundStyle(camera.meter.torchOn ? .yellow : .primary)
+            }.buttonStyle(.glass).disabled(!camera.meter.torch || camera.changing)
+                .accessibilityLabel("视频补光灯")
+            Button {
+                if AVCaptureDevice.authorizationStatus(for: .audio) == .denied && camera.options.sound {
+                    camera.notice = "请在系统设置中允许麦克风访问"
+                } else { camera.options.sound.toggle() }
+            } label: {
+                Image(systemName: camera.meter.mic ? "mic.fill" : "mic.slash.fill")
+                    .foregroundStyle(camera.meter.mic ? .primary : .yellow)
+            }.buttonStyle(.glass).disabled(lockedUI)
+                .accessibilityLabel(camera.meter.mic ? "关闭录音" : "开启录音")
+            Spacer(minLength: 0)
+            Text(camera.recording == .paused ? "暂停 " + camera.recordClock : camera.recordClock)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(camera.recording == .paused ? .yellow : .white)
+                .lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 9).padding(.vertical, 6)
+                .background(camera.recording == .running ? Color.red : Color.white.opacity(0.10), in: .capsule)
+            Spacer(minLength: 0)
+            Button(camera.meter.videoSize) { camera.options.ultraHD = camera.meter.videoSize != "4K" }
+                .font(.caption.weight(.bold)).buttonStyle(.glass)
+                .disabled(lockedUI || !camera.meter.can4K).accessibilityLabel("切换录像分辨率")
+            if !camera.recording.locked {
+                Button { settings = true } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.glass).accessibilityLabel("设置")
+            }
+        }.padding(.horizontal, 12)
+    }
+
+    private var rawHeader: some View {
+        HStack {
+            Image(systemName: "camera.aperture")
+            Text(camera.meter.rawName.map { $0 + " + JPEG" } ?? "RAW")
+                .font(.subheadline.bold()).foregroundStyle(.yellow)
+            Spacer()
+            Button { timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0) } label: {
+                if timer > 0 { Text("\(timer)s").foregroundStyle(.yellow) } else { Image(systemName: "timer") }
+            }.buttonStyle(.glass).accessibilityLabel("定时 \(timer) 秒")
+            Button { settings = true } label: { Image(systemName: "gearshape") }
+                .buttonStyle(.glass).accessibilityLabel("设置")
+        }.padding(.horizontal, 16).disabled(count > 0 || camera.busy)
+    }
+
+    private var exposureTools: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.snappy) { showEV.toggle(); showTune = false }
+                } label: {
+                    if camera.options.exposure == 0 {
+                        Image(systemName: "plusminus.circle")
+                    } else {
+                        Text(String(format: "%+.1f", camera.options.exposure)).monospacedDigit().foregroundStyle(.yellow)
+                    }
+                }.buttonStyle(.glass).accessibilityLabel("曝光补偿").disabled(camera.focusLocked)
+                Button { camera.toggleLock() } label: {
+                    Image(systemName: camera.focusLocked ? "lock.fill" : "lock.open")
+                        .foregroundStyle(camera.focusLocked ? .yellow : .white)
+                }.buttonStyle(.glass).accessibilityLabel(camera.focusLocked ? "解锁对焦和曝光" : "锁定对焦和曝光")
+                Spacer()
+            }
+            if showEV && !camera.focusLocked {
+                HStack {
+                    Text("EV").font(.caption.bold())
+                    Slider(value: $camera.options.exposure, in: -2...2, step: 0.1).tint(.yellow)
+                    Button("归零") { camera.options.exposure = 0 }.font(.caption)
+                }.padding(.horizontal, 14).padding(.vertical, 5).glassEffect(.regular, in: .capsule)
+            }
+        }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var captureStatus: some View {
+        if camera.changing || camera.recording == .starting || camera.recording == .finishing {
+            ProgressView(camera.changing ? "切换镜头" : (camera.recording == .starting ? "正在启动录像" : "正在完成视频"))
+                .padding().glassEffect(.regular, in: .rect(cornerRadius: 18))
+                .frame(maxHeight: .infinity)
+        } else if rawMode && camera.meter.rawName == nil {
+            Text("当前设备未提供 RAW 格式，请切回拍照").font(.footnote)
+                .padding(12).glassEffect(.regular, in: .capsule).padding(.bottom, 12)
+        } else if filming && !camera.meter.mic {
+            Label("无声视频", systemImage: "mic.slash.fill").font(.caption.bold())
+                .padding(9).glassEffect(.regular, in: .capsule).padding(.bottom, 12)
+        }
     }
 
     // MARK: Viewfinder
@@ -269,7 +384,10 @@ struct CameraScreen: View {
         GeometryReader { g in
             ZStack(alignment: .bottom) {
                 Color(white: 0.06)
-                Feed(finder: camera.finder)
+                Group {
+                    if filming { MovieFeed(preview: camera.moviePreview) }
+                    else { Feed(finder: camera.finder) }
+                }.frame(width: g.size.width, height: g.size.height)
                     .contentShape(Rectangle())
                     .onTapGesture { location in
                         camera.tap(CGPoint(x: location.x / g.size.width, y: location.y / g.size.height))
@@ -280,11 +398,11 @@ struct CameraScreen: View {
                         camera.zoom(min(15, max(0.5, (zoomBase ?? 1) * v.magnification)))
                     }.onEnded { _ in zoomBase = nil })
                     .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { v in
-                        guard !camera.busy, abs(v.translation.width) > 80, abs(v.translation.height) < 70, count == 0 else { return }
-                        camera.options.mode = v.translation.width < 0 ? .portrait : .photo
+                        guard !lockedUI, abs(v.translation.width) > 80, abs(v.translation.height) < 70, count == 0 else { return }
+                        camera.options.mode = camera.options.mode.swiped(left: v.translation.width < 0)
                     })
                 if camera.ready {
-                    Overlay(plan: plan, grid: grid, guides: guides, ai: camera.options.ai && !camera.meter.liveActive,
+                    Overlay(plan: plan, grid: grid, guides: guides && !filming, ai: camera.options.ai && !camera.meter.liveActive && !rawMode && !filming,
                             roll: camera.meter.roll, level: camera.options.level)
                         .allowsHitTesting(false)
                         .animation(.smooth(duration: 0.4), value: plan.aiCrop)
@@ -297,9 +415,10 @@ struct CameraScreen: View {
                             }
                     }
                     if !camera.fullscreen && count == 0 {
-                        if camera.options.look == .auto {
+                        if !showTune { exposureTools }
+                        if !filming && camera.options.look == .auto {
                             VStack(alignment: .trailing, spacing: 8) {
-                                Button { withAnimation(.smooth) { showTune.toggle() } } label: {
+                                Button { withAnimation(.smooth) { showTune.toggle(); showEV = false } } label: {
                                     Image(systemName: showTune ? "xmark" : "slider.horizontal.3")
                                         .foregroundStyle(showTune ? .yellow : .white)
                                 }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("微调色彩")
@@ -309,8 +428,9 @@ struct CameraScreen: View {
                                 }
                             }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         }
-                        if guides { hintChip.padding(.bottom, 12) }
+                        if guides && !filming && (!rawMode || camera.meter.rawName != nil) { hintChip.padding(.bottom, 12) }
                     }
+                    captureStatus
                     if count > 0 {
                         Text("\(count)").font(.system(size: 110, weight: .thin, design: .rounded))
                             .contentTransition(.numericText(countsDown: true))
@@ -344,6 +464,7 @@ struct CameraScreen: View {
 
     // What the person can still do that the AI cannot: move, step back, pose.
     private var hint: String {
+        if rawMode { return "DNG 保留原始数据 · 微调仅作用于 JPEG" }
         if let f = plan.framing, camera.options.ai {
             if !f.zoomable { return plan.scene + " · " + plan.direction }
             let outside = f.view.minX < -0.08 || f.view.maxX > 1.08 || f.view.minY < -0.08 || f.view.maxY > 1.08
@@ -464,23 +585,30 @@ struct CameraScreen: View {
             }
         }
         .popoverTip(modeTip, arrowEdge: .bottom)
-        .disabled(count > 0 || camera.busy)
+        .disabled(count > 0 || lockedUI)
         .opacity(camera.fullscreen ? 0 : 1)
     }
 
     private var controls: some View {
         HStack {
-            if camera.last == nil && camera.developing == 0 {
+            if camera.recording.locked {
+                Button { camera.togglePause() } label: {
+                    Image(systemName: camera.recording == .paused ? "play.fill" : "pause.fill").frame(width: 44,height: 44)
+                }.buttonStyle(.glass).buttonBorderShape(.circle).disabled(!camera.recording.canStop)
+                    .accessibilityLabel(camera.recording == .paused ? "继续录像" : "暂停录像")
+            } else if camera.last == nil && camera.clip == nil && camera.dng == nil && camera.negativeBackup == nil && camera.developing == 0 {
                 PhotosPicker(selection: $picked, matching: .images) {
                     Image(systemName: "photo.badge.plus").font(.title3)
                         .frame(width: 52, height: 52)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.08)))
                 }
-                .accessibilityLabel("从相册导入照片修图")
+                .accessibilityLabel("从相册导入照片修图").disabled(lockedUI || count > 0)
             } else {
             Button { review = true } label: {
                 ZStack {
-                    if let data = camera.last, let thumb = thumbnail(data) {
+                    if camera.clip != nil {
+                        Image(systemName: "play.rectangle.fill").font(.title2).frame(width: 52, height: 52)
+                    } else if let thumb {
                         Image(uiImage: thumb).resizable().scaledToFill()
                             .frame(width: 52, height: 52)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -489,20 +617,25 @@ struct CameraScreen: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.08))
                             .frame(width: 52, height: 52)
                     }
+                    if camera.dng != nil { Text("DNG").font(.caption2.bold()).padding(3).background(.black.opacity(0.7), in: .capsule).offset(y: 17) }
                     if camera.developing > 0 { ProgressView().controlSize(.small) }
                 }
                 .animation(.smooth, value: camera.last)
             }
             .buttonStyle(.plain)
-            .disabled(camera.last == nil)
+            .disabled(lockedUI || count > 0 || camera.developing > 0)
             .accessibilityLabel(camera.developing > 0 ? "正在处理照片" : "查看上张照片")
             }
             Spacer()
             Button(action: shutter) {
                 ZStack {
                     Circle().stroke(.white, lineWidth: 4).frame(width: 78, height: 78)
-                    Circle().fill(.white).frame(width: 64, height: 64).scaleEffect(camera.busy ? 0.88 : 1)
-                    if camera.busy { ProgressView().tint(.black) }
+                    if filming {
+                        RoundedRectangle(cornerRadius: camera.recording.locked ? 7 : 32)
+                            .fill(.red).frame(width: camera.recording.locked ? 34 : 64, height: camera.recording.locked ? 34 : 64)
+                            .animation(.snappy, value: camera.recording.locked)
+                    } else { Circle().fill(.white).frame(width: 64, height: 64).scaleEffect(camera.busy ? 0.88 : 1) }
+                    if camera.busy || camera.filesSaving { ProgressView().tint(.black) }
                     else if count > 0 { RoundedRectangle(cornerRadius: 6).fill(.red).frame(width: 26, height: 26) }
                     else if portrait { Image(systemName: "f.cursive").font(.title3.weight(.semibold)).foregroundStyle(.black.opacity(0.7)) }
                 }
@@ -511,14 +644,14 @@ struct CameraScreen: View {
             }
             .buttonStyle(.plain)
             .disabled(!enabled && count == 0)
-            .accessibilityLabel(count > 0 ? "取消倒计时" : (portrait ? "拍摄人像" : "拍照"))
+            .accessibilityLabel(filming ? (camera.recording.locked ? "停止录像" : "开始录像") : (count > 0 ? "取消倒计时" : (portrait ? "拍摄人像" : "拍照")))
             Spacer()
             Button { camera.flip() } label: {
                 Image(systemName: "arrow.triangle.2.circlepath").font(.title3)
                     .frame(width: 44, height: 44)
             }
             .buttonStyle(.glass).buttonBorderShape(.circle)
-            .disabled(!enabled || count > 0)
+            .disabled(lockedUI || !camera.ready || rawMode || count > 0).opacity(rawMode || camera.recording.locked ? 0 : 1)
             .accessibilityLabel("切换前后摄像头")
         }
         .padding(.horizontal, 30)
@@ -533,6 +666,16 @@ struct CameraScreen: View {
     private var preferences: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("优先录制 4K", isOn: $camera.options.ultraHD)
+                    Toggle("录制声音", isOn: $camera.options.sound)
+                    if AVCaptureDevice.authorizationStatus(for: .audio) == .denied { systemSettings }
+                } header: { Text("视频") } footer: {
+                    Text("录像使用系统原生色彩。镜头不支持 4K 时自动使用较低分辨率，顶部显示实际规格。录制时左侧按钮可暂停和继续，红色方块结束保存。")
+                }
+                Section {
+                    Text("RAW 使用后置主摄，优先选择 Apple ProRAW，其次为 Bayer RAW。DNG 与 JPEG 分开保存，调色只用于 JPEG。RAW 不使用实况、连拍、闪光灯和自动裁切。")
+                } header: { Text("RAW") }
                 Section {
                     Toggle("AI 构图", isOn: $camera.options.ai)
                     Toggle("自动校平", isOn: $camera.options.level)
@@ -566,17 +709,19 @@ struct CameraScreen: View {
                 Section {
                     PhotosPicker(selection: $picked, matching: .images) {
                         Label("从相册导入修图", systemImage: "photo.badge.plus")
-                    }
+                    }.disabled(camera.filesSaving || camera.saveFailed || camera.developing > 0)
+                    if camera.options.mode.supportsLive {
                     Toggle("实况照片", isOn: $camera.options.live)
                         .disabled(camera.busy || (!camera.meter.liveSupported && !camera.options.live))
                     if !camera.meter.liveSupported { Text("当前镜头暂不支持实况").foregroundStyle(.secondary) }
+                    }
                 } footer: {
                     Text("导入后自动修图，可切换风光或人像，另存为静态照片。实况保留原始无声动态片段，调色和人像虚化用于封面。实况开启时暂停连拍优选、裁切与校平。")
                 }
                 Section {
                     systemSettings
                 } footer: {
-                    Text("左右滑动取景器切换拍照与人像，轻点对焦，双指缩放。取景框外的暗区是 AI 预计裁掉的部分。识别、构图和调色都在本机完成；站位建议只参考画面，请先确认周围安全。")
+                    Text("左右滑动切换模式。轻点对焦，双指缩放。左上角可调整曝光或锁定对焦与曝光。取景框外的暗区是 AI 预计裁掉的部分。识别、构图和调色都在本机完成；站位建议只参考画面，请先确认周围安全。")
                 }
             }
             .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
@@ -629,6 +774,15 @@ struct CameraScreen: View {
         }
     }
 
+    @ViewBuilder private var retryMedia: some View {
+        if camera.saveFailed {
+            Text("未存入相册，请先导出或重试。").font(.footnote).foregroundStyle(.yellow)
+            HStack {
+                systemSettings
+                Button("重试保存") { camera.retrySave() }
+            }.buttonStyle(.glass)
+        }
+    }
     private var reviewScreen: some View {
         NavigationStack {
             VStack(spacing: 12) {
@@ -636,6 +790,22 @@ struct CameraScreen: View {
                     ProgressView(loadingPhoto ? "正在读取照片" : "正在分析光线、人物和构图")
                 } else if camera.importFailed {
                     ContentUnavailableView("无法处理这张照片", systemImage: "photo", description: Text("请点左上角选择其他照片"))
+                } else if let clip = camera.clip {
+                    VideoPlayer(player: player)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .padding(.horizontal)
+                        .onAppear {
+                            let video = AVPlayer(url: clip.url)
+                            player = video
+                            video.play()
+                        }
+                        .onDisappear { player?.pause() }
+                    Text(camera.lastSelection).font(.footnote)
+                    ShareLink(item: clip.url) { Label("导出视频", systemImage: "square.and.arrow.up") }.buttonStyle(.glass)
+                    retryMedia
+                } else if camera.last == nil && (camera.dng != nil || camera.negativeBackup != nil) {
+                    Label("DNG 原片 · 暂无预览", systemImage: "camera.aperture")
+                    retryMedia
                 } else if let data = camera.last, let image = UIImage(data: data) {
                     let original = camera.lastOriginal.flatMap { UIImage(data: $0) }
                     if let player {
@@ -687,7 +857,13 @@ struct CameraScreen: View {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { review = false }.disabled(editing) }
                 ToolbarItem(placement: .topBarLeading) {
                     PhotosPicker(selection: $picked, matching: .images) { Image(systemName: "photo.badge.plus") }
-                        .accessibilityLabel("导入照片修图").disabled(editing)
+                        .accessibilityLabel("导入照片修图").disabled(editing || camera.filesSaving || camera.saveFailed)
+                }
+                if !editing, let raw = camera.dng {
+                    ToolbarItem(placement: .bottomBar) {
+                        ShareLink(item: raw.url) { Label("导出 DNG", systemImage: "doc") }
+                            .labelStyle(.titleAndIcon)
+                    }
                 }
                 if !editing, !camera.importFailed, let data = camera.last, let image = UIImage(data: data) {
                     ToolbarItem(placement: .bottomBar) {
@@ -714,13 +890,15 @@ struct CameraScreen: View {
     }
 
     private func shutter() {
+        if camera.recording.canStop { camera.toggleMovie(); return }
         if count > 0 { cancelTimer(); return }
         guard enabled else { return }
-        if camera.saveFailed { replace = true; return }
+        if camera.saveFailed || camera.pendingImport { replace = true; return }
         startTimer()
     }
     private func cancelTimer() { timerTask?.cancel(); count = 0 }
     private func startTimer() {
+        if filming { camera.toggleMovie(); return }
         timerTask = Task { @MainActor in
             count = timer
             while count > 0 {
@@ -734,6 +912,32 @@ struct CameraScreen: View {
             try? await Task.sleep(for: .milliseconds(110))
             flash = false
         }
+    }
+}
+
+private final class MovieView: UIView {
+    let preview: AVCaptureVideoPreviewLayer
+    init(_ preview: AVCaptureVideoPreviewLayer) {
+        self.preview = preview
+        super.init(frame: .zero)
+        layer.addSublayer(preview)
+    }
+    required init?(coder: NSCoder) { nil }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        preview.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+private struct MovieFeed: UIViewRepresentable {
+    let preview: AVCaptureVideoPreviewLayer
+    func makeUIView(context: Context) -> MovieView { MovieView(preview) }
+    func updateUIView(_ v: MovieView, context: Context) {}
+    static func dismantleUIView(_ v: MovieView, coordinator: ()) {
+        if v.preview.superlayer === v.layer { v.preview.removeFromSuperlayer() }
     }
 }
 
