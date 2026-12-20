@@ -134,6 +134,10 @@ final class Capture: NSObject, ObservableObject {
                 self.resetGuide()
                 return
             }
+            #if targetEnvironment(simulator)
+            self.start()
+            return
+            #endif
             if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
                 AVCaptureDevice.requestAccess(for: .video) { _ in self.queue.async { self.start() } }
             } else { self.start() }

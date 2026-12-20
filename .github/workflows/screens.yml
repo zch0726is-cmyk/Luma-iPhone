@@ -35,6 +35,7 @@ jobs:
           xcrun simctl bootstatus "$dev" -b
           xcrun simctl ui "$dev" appearance dark
           xcrun simctl install "$dev" "$app"
+          xcrun simctl privacy "$dev" grant camera com.example.LumaFrame || true
           mkdir -p shots
           shoot() {
             name=$1; shift
