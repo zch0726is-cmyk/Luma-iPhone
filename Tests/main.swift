@@ -127,3 +127,27 @@ precondition(Framer.ideal(Reading(photometry: land))?.view == Framer.unit, "alre
 land.horizonConfidence = 0.2
 precondition(Framer.ideal(Reading(photometry: land)) == nil, "no confident sky line, no landscape framing")
 print("Landscape framing passed.")
+
+var layouts = 0
+for h in 11...89 {
+    for kind in 1...5 {
+        for j in 0...10 {
+            var sky = LMLight()
+            sky.horizon = Float(h)/100
+            sky.horizonConfidence = 0.8
+            sky.skyDetail = j % 2 == 0 ? 1.55 : 0.7
+            sky.scenery = Int32(kind)
+            sky.detailTarget = lmLayoutTarget(sky.scenery)
+            sky.detailCentre = 0.6
+            let object = CGRect(x: CGFloat(j) * 0.09, y: CGFloat(h)/100 - 0.08, width: 0.09, height: 0.13)
+            let f = Framer.landscape(sky, subject: object)
+            let box = Framer.fit(f.view, keep: f.keep, minimum: 0.7)
+            precondition(box.width >= 0.799 && box.insetBy(dx: -1e-6, dy: -1e-6).contains(object))
+            precondition(f.aim != nil && f.line != nil && !f.zoomable)
+            let goal = f.aim!, line = f.line!
+            precondition(abs((line - box.minY)/box.height-goal) <= abs(line-goal)+0.01)
+            layouts += 1
+        }
+    }
+}
+print("Scenic layout and protected subject checks passed: \(layouts)")

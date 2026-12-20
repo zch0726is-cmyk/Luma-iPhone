@@ -16,6 +16,7 @@ final class MotionFile {
 }
 
 struct Options {
+    var tuning = ColourTune()
     var mode = Mode.photo
     var aperture: Float = 2.8
     var ai = true          // AI framing: zoom, lens and crop
@@ -67,6 +68,7 @@ final class Capture: NSObject, ObservableObject {
     @Published private(set) var importBusy = false
     @Published private(set) var editStyle = EditStyle.auto
     @Published private(set) var trimImport = true
+    @Published private(set) var importTune = ColourTune()
     @Published private(set) var importFailed = false
     private var reviewID = UUID()
     @Published private(set) var pendingImport = false   // an edited import waiting for 存储
@@ -473,8 +475,8 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
         guard !frameInFlight else { return }
-        if previewRecipe?.look != settings.look {
-            previewRecipe = Recipe(choice: settings.look, plan: plan)
+        if previewRecipe?.tuning != settings.tuning || previewRecipe?.look != settings.look {
+            previewRecipe = Recipe(choice: settings.look, plan: plan, tuning: settings.tuning)
         }
         guard let recipe = previewRecipe else { return }
         var source = small
@@ -660,7 +662,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
 
     // A photo from the library: the same analysis, AI colour, crop and aesthetics review, then shown
     // for comparison. Nothing is written until 存储, and then as a new photo beside the original.
-    func importPhoto(_ data: Data, style: EditStyle = .auto, crop: Bool = true) {
+    func importPhoto(_ data: Data, style: EditStyle = .auto, crop: Bool = true, tuning: ColourTune = ColourTune()) {
         guard !importBusy else { return }
         importBusy = true
         importFailed = false
@@ -669,6 +671,8 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         trimImport = crop
         var config = Options()
         config.ai = crop
+        config.tuning = tuning
+        importTune = tuning
         config.mode = style == .portrait ? .portrait : .photo
         config.aperture = max(3.5, options.aperture)
         let opts = config
@@ -849,8 +853,8 @@ extension Capture {
                               bias: p.ev, front: false, flash: true, depth: false, director: director, roll: 0.004)
             DispatchQueue.main.async { self.meter = value }
         }
-        if previewRecipe?.look != settings.look || previewRecipe == nil {
-            previewRecipe = Recipe(choice: settings.look, plan: plan)
+        if previewRecipe?.tuning != settings.tuning || previewRecipe?.look != settings.look || previewRecipe == nil {
+            previewRecipe = Recipe(choice: settings.look, plan: plan, tuning: settings.tuning)
         }
         if let recipe = previewRecipe {
             let display = recipe.render(frame, final: false)

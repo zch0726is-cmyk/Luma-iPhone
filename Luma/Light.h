@@ -1,12 +1,15 @@
 #ifndef LUMA_LIGHT_H
 #define LUMA_LIGHT_H
-#include "ToneWeights.h"
+#include "ScenicWeights.h"
+static inline float lmLayoutTarget(int type){return type>=1 && type<=5?viewCentres[type-1]:.5f;}
 // Shared portable engine. The input is upright, top row first, display-referred sRGB RGBA.
 typedef struct { float x, y, w, h; } LMRegion;
 typedef struct {
     float mean, low, mid, high, white, nearWhite, clipped, warmth, subject, detail;
     float ev, shadows, shoulder, fill, strength, motion;
     float learnedEV, learnedWarm, learnedGreen;
+    float sceneryConfidence, detailCentre, detailTarget;
+    int scenery; // 1 sunset, 2 snow, 3 greenery, 4 water, 5 terrain; 0 unknown
     int count, backlit, dark;
     // AI colour, measured per picture. All zero means "leave it alone".
     float wbWarm, wbGreen;      // log2 corrections applied in linear light (R/B axis, G axis)
@@ -303,33 +306,51 @@ static inline float lmResidual(float x,float scale,float noise,float gain,float 
     float a=lmMin(limit,lmMax(0,lmMin(1,lmAbs(x))*scale-noise)*gain);
     return x<0?-a:a;
 }
-// Same sampling, moments, dense layers and dead bands as Tests/train_tone.py.
+// Match the centred samples, band statistics and fifth-brightest channel in learn_scenery.py.
 static inline void lmLearn(const unsigned char *pixels,int w,int h,int faces,LMLight *m){
-    float x[24]={0},h1[48],h2[24],z[3];
-    x[17]=x[18]=x[19]=1;
-    for(int iy=0;iy<12;iy++)for(int ix=0;ix<12;ix++){
-        const unsigned char *p=pixels+4*((2*iy+1)*h/24*w+(2*ix+1)*w/24);
-        float r=p[0]/255.f,g=p[1]/255.f,b=p[2]/255.f;
-        float y=.2126f*r+.7152f*g+.0722f*b,hi=lmMax(r,lmMax(g,b)),lo=lmMin(r,lmMin(g,b));
-        float s=hi-lo,u=r-g,v=g-b;
-        float t[]={r,g,b,y*y,s,s*s,u,v,u*u,v*v,u*y*y,v*y*y,hi>.985f,lo<.025f};
-        for(int i=0;i<14;i++)x[i]+=t[i]/144;
-        for(int i=0;i<3;i++){
-            x[14+i]=lmMax(x[14+i],t[i]);
-            x[17+i]=lmMin(x[17+i],t[i]);
+    float x[51]={0},a[51],h1[48],h2[24],z[5],tops[3][5]={{0}};
+    float total=0, moment=0;
+    x[38]=x[39]=x[40]=1;
+    for(int iy=0;iy<16;iy++){
+        float last=0;
+        for(int ix=0;ix<16;ix++){
+            const unsigned char *p=pixels+4*((2*iy+1)*h/32*w+(2*ix+1)*w/32);
+            float r=p[0]/255.f,g=p[1]/255.f,b=p[2]/255.f;
+            float y=.2126f*r+.7152f*g+.0722f*b,s=lmMax(r,lmMax(g,b))-lmMin(r,lmMin(g,b));
+            float d=ix?lmAbs(y-last):0; last=y;
+            if(ix){moment+=(d+.005f)*(iy+.5f)/16;total+=d+.005f;}
+            float t[]={r,g,b,y*y,s,d,(g-r)*(g-b),(b-r)*y};
+            for(int j=0;j<8;j++)x[4*j+iy/4]+=t[j]/64;
+            for(int j=0;j<3;j++){
+                float val=t[j];x[38+j]=lmMin(x[38+j],val);
+                x[41+j]+=(val>.98f)/256.f;x[44+j]+=val/256;x[47+j]+=val*val/256;
+                for(int k=0;k<5;k++)if(val>tops[j][k]){
+                    float swap=tops[j][k];tops[j][k]=val;val=swap;
+                }
+            }
         }
-        if(iy<4)x[20]+=y/48;
-        if(iy>=8)x[21]+=y/48;
-        x[22]+=u*v/144;
     }
-    x[23]=faces?1:0;
-    for(int i=0;i<24;i++)x[i]=lmMin(5,lmMax(-5,(x[i]-lmMu[i])/lmStd[i]));
-    lmDense(x,24,lmW1,lmB1,h1,48,1);
-    lmDense(h1,48,lmW2,lmB2,h2,24,1);
-    lmDense(h2,24,lmW3,lmB3,z,3,0);
-    m->learnedEV=lmResidual(z[0],.43f,.048f,.65f,.17f);
-    m->learnedWarm=lmResidual(z[1],.34f,.022f,.68f,.13f);
-    m->learnedGreen=lmResidual(z[2],.24f,.016f,.68f,.095f);
+    for(int j=0;j<3;j++){x[32+j]=tops[j][0];x[35+j]=tops[j][4];}
+    m->detailCentre=moment/total;m->detailTarget=.5f;
+    if(!faces){
+        for(int i=0;i<50;i++)a[i]=lmMin(5,lmMax(-5,(x[i]-viewMean[i])/viewStd[i]));
+        lmDense(a,50,viewW1,viewB1,h1,32,1);
+        lmDense(h1,32,viewW2,viewB2,h2,16,1);
+        lmDense(h2,16,viewW3,viewB3,z,5,0);
+        int best=0;float sum=0;
+        for(int i=1;i<5;i++)if(z[i]>z[best])best=i;
+        for(int i=0;i<5;i++)sum+=lmExp2(1.442695f*(z[i]-z[best]));
+        m->sceneryConfidence=1/sum;
+        if(m->sceneryConfidence>.65f){m->scenery=best+1;m->detailTarget=viewCentres[best];}
+    }
+    x[50]=faces?1:0;
+    for(int i=0;i<51;i++)a[i]=lmMin(5,lmMax(-5,(x[i]-naturalMean[i])/naturalStd[i]));
+    lmDense(a,51,naturalW1,naturalB1,h1,48,1);
+    lmDense(h1,48,naturalW2,naturalB2,h2,24,1);
+    lmDense(h2,24,naturalW3,naturalB3,z,3,0);
+    m->learnedEV=lmResidual(z[0],.43f,.022f,.91f,.24f);
+    m->learnedWarm=lmResidual(z[1],.34f,.019f,.86f,.19f);
+    m->learnedGreen=lmResidual(z[2],.24f,.014f,.87f,.15f);
 }
 static inline LMLight lmMeasure(const unsigned char *pixels, int w,int h,
                                 const LMRegion *boxes,int count,int faces,
@@ -480,14 +501,17 @@ static inline void lmColor(float r,float g,float b,LMLight m,int style,float loc
     if(style==0){
         // Preserve deliberately coloured light, low-key scenes and specular highlights.
         float protect=1-.88f*lmMax(m.golden,m.snow);
-        float e=m.learnedEV*protect*(m.dark?.20f:.8f);
-        float u=m.learnedWarm*protect,v=m.learnedGreen*protect;
+        float e=m.learnedEV*protect*(m.dark?.25f:.94f);
+        float u=m.learnedWarm*protect,v=m.learnedGreen*(1-.55f*m.golden);
         if(e>0)e*=1-lmLevel(m.nearWhite,.04f,.23f);
-        r=lmUnit(r+r*(lmExp2(e+u*.5f-v/3)-1)*(1-lmLevel(r,.64f,1)));
-        g=lmUnit(g+g*(lmExp2(e+2*v/3)-1)*(1-lmLevel(g,.64f,1)));
-        b=lmUnit(b+b*(lmExp2(e-u*.5f-v/3)-1)*(1-lmLevel(b,.64f,1)));
-        m.wbWarm*=1-.60f*lmLevel(lmAbs(u),0,.055f);
-        m.wbGreen*=1-.60f*lmLevel(lmAbs(v),0,.04f);
+        r=lmUnit(r+r*(lmExp2(e+u*.5f-v/3)-1)*(1-lmLevel(r,.69f,1)));
+        g=lmUnit(g+g*(lmExp2(e+2*v/3)-1)*(1-lmLevel(g,.69f,1)));
+        b=lmUnit(b+b*(lmExp2(e-u*.5f-v/3)-1)*(1-lmLevel(b,.69f,1)));
+        // Never stack a full grey-world estimate on a learned correction.
+        m.wbWarm*=protect*(.39f-.32f*lmLevel(lmAbs(u),0,.055f));
+        m.wbGreen*=.55f-.44f*lmLevel(lmAbs(v),0,.04f);
+        m.whiteLift*=.48f;m.black*=.43f;m.contrast*=.72f;m.vibrance*=.60f;
+        m.shadows*=.56f;m.shoulder*=.66f;
         // AI colour: white balance in linear light, keeping luminance.
         if(m.wbWarm!=0 || m.wbGreen!=0){
             float gr=lmExp2(.5f*m.wbWarm-m.wbGreen/3), gg=lmExp2(2*m.wbGreen/3), gb=lmExp2(-.5f*m.wbWarm-m.wbGreen/3);

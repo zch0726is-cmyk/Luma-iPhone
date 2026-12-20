@@ -36,6 +36,42 @@ private func number(_ v: Double) -> String {
     return v.rounded() == v ? String(format: "%.0f", v) : String(format: "%.1f", v)
 }
 
+private struct TuneStrip: View {
+    @Binding var value: ColourTune
+    var finish: () -> Void
+    @State private var channel = 0
+    private var axis: Binding<Double> {
+        switch channel {
+        case 1: return $value.warmth
+        case 2: return $value.tint
+        default: return $value.mix
+        }
+    }
+    var body: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Picker("色彩", selection: $channel) {
+                    Text("AI 强度").tag(0)
+                    Text("冷暖").tag(1)
+                    Text("色调").tag(2)
+                }.pickerStyle(.segmented)
+                Button { value = ColourTune(); finish() } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                }.accessibilityLabel("还原默认调色")
+            }
+            HStack {
+                Text(["原色","冷","绿"][channel])
+                Slider(value: axis, in: channel == 0 ? 0.0...1.0 : -1.0...1.0, step: 0.05) { dragging in
+                    if !dragging { finish() }
+                }.id(channel)
+                Text(["自动","暖","洋红"][channel])
+                Text(String(format: channel == 0 ? "%.0f%%" : "%+.0f", axis.wrappedValue*100))
+                    .monospacedDigit().frame(width: 42)
+            }.font(.caption)
+        }
+    }
+}
+
 struct CameraScreen: View {
     @StateObject private var camera = Capture()
     @Environment(\.scenePhase) private var phase
@@ -44,6 +80,9 @@ struct CameraScreen: View {
     @State private var grid = false
     @State private var guides = true
     @State private var pose = 0
+    @State private var showTune = false
+    @State private var adjustImport = false
+    @State private var draft = ColourTune()
     @State private var timer = 0
     @State private var count = 0
     @State private var timerTask: Task<Void, Never>?
@@ -64,7 +103,12 @@ struct CameraScreen: View {
     private var plan: Plan { camera.meter.plan }
     private var portrait: Bool { camera.options.mode == .portrait }
     private var enabled: Bool { camera.ready && !camera.busy && !editing && !settings && !review && !replace && phase == .active }
-    private var settled: Bool { camera.options.ai && camera.meter.director == .ai && plan.framing != nil && !plan.moving }
+    private var settled: Bool {
+        if let f = plan.framing, !f.zoomable {
+            guard let line = f.line, let aim = f.aim else { return false }
+            return abs(line - aim) < 0.055 && !plan.moving
+        }
+        return camera.options.ai && camera.meter.director == .ai && plan.framing != nil && !plan.moving }
 
     var body: some View {
         GeometryReader { geo in
@@ -126,6 +170,8 @@ struct CameraScreen: View {
             Task { @MainActor in
                 defer { loadingPhoto = false; picked = nil }
                 if let data = try? await item.loadTransferable(type: Data.self) {
+                    draft = ColourTune()
+                    adjustImport = false
                     camera.importPhoto(data)
                 } else {
                     openImport = false
@@ -250,7 +296,21 @@ struct CameraScreen: View {
                                 if !Task.isCancelled { lastTap = nil }
                             }
                     }
-                    if guides && !camera.fullscreen { hintChip.padding(.bottom, 12) }
+                    if !camera.fullscreen && count == 0 {
+                        if camera.options.look == .auto {
+                            VStack(alignment: .trailing, spacing: 8) {
+                                Button { withAnimation(.smooth) { showTune.toggle() } } label: {
+                                    Image(systemName: showTune ? "xmark" : "slider.horizontal.3")
+                                        .foregroundStyle(showTune ? .yellow : .white)
+                                }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel("微调色彩")
+                                if showTune {
+                                    TuneStrip(value: $camera.options.tuning, finish: {})
+                                        .padding(12).glassEffect(.regular, in: .rect(cornerRadius: 18))
+                                }
+                            }.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        }
+                        if guides { hintChip.padding(.bottom, 12) }
+                    }
                     if count > 0 {
                         Text("\(count)").font(.system(size: 110, weight: .thin, design: .rounded))
                             .contentTransition(.numericText(countsDown: true))
@@ -285,6 +345,7 @@ struct CameraScreen: View {
     // What the person can still do that the AI cannot: move, step back, pose.
     private var hint: String {
         if let f = plan.framing, camera.options.ai {
+            if !f.zoomable { return plan.scene + " · " + plan.direction }
             let outside = f.view.minX < -0.08 || f.view.maxX > 1.08 || f.view.minY < -0.08 || f.view.maxY > 1.08
             if outside && camera.meter.zoom <= camera.meter.minZoom * 1.03 { return "后退一步，画面装不下" }
             if plan.moving { return "动态抓拍，AI 暂不裁切" }
@@ -294,13 +355,20 @@ struct CameraScreen: View {
         return plan.direction
     }
 
+    private var displayedHint: String {
+        if plan.framing?.zoomable == false && pose > 0 {
+            let index = pose % (plan.poses.count + 1)
+            return index == 0 ? hint : plan.poses[index-1]
+        }
+        return plan.people > 0 && guides ? hint + "  " + plan.poses[pose % plan.poses.count] : hint
+    }
     private var hintChip: some View {
         Button { pose += 1 } label: {
             HStack(spacing: 6) {
                 Image(systemName: settled ? "checkmark.circle.fill" : (plan.people > 0 ? "figure.stand" : "viewfinder"))
                     .foregroundStyle(settled ? .yellow : .primary)
                     .contentTransition(.symbolEffect(.replace))
-                Text(plan.people > 0 && guides ? hint + "  " + plan.poses[pose % plan.poses.count] : hint)
+                Text(displayedHint)
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
             .font(.footnote.weight(.medium))
@@ -310,7 +378,7 @@ struct CameraScreen: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 16)
         .animation(.smooth, value: hint)
-        .accessibilityHint("切换姿势建议")
+        .accessibilityHint("切换拍摄建议")
     }
 
     // MARK: Zoom and aperture
@@ -535,15 +603,28 @@ struct CameraScreen: View {
         if camera.pendingImport, let original = camera.lastOriginal {
             VStack(spacing: 8) {
                 Picker("修图方案", selection: Binding(get: { camera.editStyle }, set: { next in
-                    camera.importPhoto(original, style: next, crop: camera.trimImport)
+                    camera.importPhoto(original, style: next, crop: camera.trimImport, tuning: draft)
                 })) {
                     ForEach(EditStyle.allCases, id: \.self) { style in
                         Text(style.rawValue).tag(style)
                     }
                 }.pickerStyle(.segmented)
-                Toggle("自动构图", isOn: Binding(get: { camera.trimImport }, set: { enabled in
-                    camera.importPhoto(original, style: camera.editStyle, crop: enabled)
-                })).font(.subheadline)
+                HStack {
+                    Button {
+                        withAnimation(.smooth) { adjustImport.toggle() }
+                    } label: { Label("微调", systemImage: "slider.horizontal.3") }.buttonStyle(.glass)
+                    Spacer()
+                    Toggle("自动构图", isOn: Binding(get: { camera.trimImport }, set: { enabled in
+                        camera.importPhoto(original, style: camera.editStyle, crop: enabled, tuning: draft)
+                    })).fixedSize()
+                }.font(.subheadline)
+                if adjustImport {
+                    TuneStrip(value: $draft) {
+                        if draft != camera.importTune {
+                            camera.importPhoto(original, style: camera.editStyle, crop: camera.trimImport, tuning: draft)
+                        }
+                    }
+                }
             }.padding(.horizontal)
         }
     }
@@ -560,7 +641,7 @@ struct CameraScreen: View {
                     if let player {
                         VideoPlayer(player: player).padding(.horizontal)
                     } else {
-                    TipView(compareTip).padding(.horizontal)
+                    if !adjustImport || !camera.pendingImport { TipView(compareTip).padding(.horizontal) }
                     Image(uiImage: comparing ? (original ?? image) : image).resizable().scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {},
@@ -694,6 +775,22 @@ struct Overlay: View {
                     lines.addLine(to: CGPoint(x: frame.maxX, y: frame.minY + frame.height * n))
                 }
                 ctx.stroke(lines, with: .color(.white.opacity(0.35)), lineWidth: 0.5)
+            }
+            if guides, let f = plan.framing, let line = f.line, let aim = f.aim {
+                let onTarget = abs(line - aim) < 0.055
+                let y = aim*h
+                var marks = Path()
+                for x in [frame.minX+8,frame.maxX-36] {
+                    marks.move(to: CGPoint(x: x, y: y))
+                    marks.addLine(to: CGPoint(x: x+28, y: y))
+                }
+                ctx.stroke(marks, with: .color(onTarget ? .yellow : .white), lineWidth: 2)
+                if !onTarget {
+                    var indicator = Path()
+                    indicator.move(to: CGPoint(x: frame.midX-20, y: line*h))
+                    indicator.addLine(to: CGPoint(x: frame.midX+20, y: line*h))
+                    ctx.stroke(indicator, with: .color(.yellow), lineWidth: 1.5)
+                }
             }
             if guides, let s = plan.subject, plan.framing?.zoomable ?? true {
                 let box = rect(s.box).insetBy(dx: -6, dy: -6)

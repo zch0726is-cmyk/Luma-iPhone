@@ -3,7 +3,14 @@ import ImageIO
 import UIKit
 import Vision
 
+struct ColourTune: Equatable {
+    var mix: Double = 1
+    var warmth: Double = 0
+    var tint: Double = 0
+}
+
 struct Recipe {
+    let tuning: ColourTune
     let look: Look
     let crop: CGRect
     let grain: Bool
@@ -19,7 +26,8 @@ struct Recipe {
         CIContext(options: [.cacheIntermediates: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
     }
 
-    init(choice: Look, plan: Plan, trim: CGRect? = nil, grain: Bool = false, final: Bool = false) {
+    init(choice: Look, plan: Plan, trim: CGRect? = nil, grain: Bool = false, final: Bool = false, tuning: ColourTune = ColourTune()) {
+        self.tuning = tuning
         let resolved = choice == .auto ? plan.look : choice
         look = choice
         crop = trim ?? CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -135,6 +143,23 @@ struct Recipe {
                 output = mapped(base, localCube).applyingFilter("CIBlendWithMask", parameters: [
                     kCIInputMaskImageKey: mask, kCIInputBackgroundImageKey: output
                 ])
+            }
+        }
+        if look == .auto {
+            if tuning.mix < 1 {
+                let neutral = source.cropped(to: rect)
+                output = neutral.applyingFilter("CIDissolveTransition", parameters: [
+                    kCIInputTargetImageKey: output, kCIInputTimeKey: tuning.mix
+                ]).cropped(to: rect)
+            }
+            if tuning.warmth != 0 || tuning.tint != 0 {
+                let w = CGFloat(tuning.warmth) * 0.09
+                let t = CGFloat(tuning.tint) * 0.055
+                output = output.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 1+w+t, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: 1-t*0.55, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: 1-w+t, w: 0)
+                ]).applyingFilter("CIColorClamp")
             }
         }
         if final && grain, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
@@ -346,7 +371,7 @@ final class Developer {
         if options.ai {
             (trim, review, taste) = reviewCrop(upright, trim: plan.aiCrop, base: plan.aesthetic)
         }
-        let recipe = Recipe(choice: options.look, plan: plan, trim: trim, grain: options.grain, final: true)
+        let recipe = Recipe(choice: options.look, plan: plan, trim: trim, grain: options.grain, final: true, tuning: options.tuning)
         var prepared = upright
         var treatment = ""
         if iso >= 800 {
@@ -371,7 +396,9 @@ final class Developer {
         // The framing label already names the scene for landscapes ("风光 · 天空为主").
         let framed = trim != unit ? (plan.framing?.label ?? "AI 裁切") : nil
         var parts = framed.map { $0.hasPrefix(plan.scene) ? [] : [plan.scene] } ?? [plan.scene]
-        if options.look == .auto { parts.append("AI 调色") }
+        if options.look == .auto {
+            parts.append(options.tuning.mix == 0 ? "手动色彩" : "AI 调色 \(Int((options.tuning.mix*100).rounded()))%")
+        }
         if !treatment.isEmpty { parts.append(treatment) }
         if recipe.localCube != nil { parts.append("分区补光") }
         if recipe.sky != nil { parts.append("渐变灰镜") }
@@ -400,6 +427,10 @@ final class Developer {
     private func matches(_ a: Plan, _ b: Plan) -> Bool {
         guard a.people == b.people, a.faces.count == b.faces.count else { return false }
         if a.faces.isEmpty {
+            if let f = a.framing, let g = b.framing, !f.zoomable, !g.zoomable,
+               let x = f.line, let y = g.line, f.label == g.label, abs(x-y) < 0.06 {
+                return true
+            }
             guard let x = a.subject?.anchor, let y = b.subject?.anchor else { return false }
             return hypot(x.x-y.x,x.y-y.y) < 0.16
         }
@@ -498,7 +529,7 @@ final class Developer {
             note = note.isEmpty ? result.1 : result.1 + " · " + note
         }
         let recipe = Recipe(choice: info.options.look, plan: plan, trim: trim,
-                            grain: info.options.grain && info.options.mode == .photo, final: true)
+                            grain: info.options.grain && info.options.mode == .photo, final: true, tuning: info.options.tuning)
         let photo = recipe.render(image, final: true)
         let result = Developer.encode(photo, like: chosen.bytes, context: context)
         return Developed(photo: result ?? chosen.bytes, original: chosen.bytes, number: chosen.number,

@@ -6,7 +6,7 @@ name: Build Luma
 on:
   workflow_dispatch:
   push:
-    branches: [main, luma-0.10-trained-camera]
+    branches: [main, luma-0.11-landscape]
   pull_request:
     branches: [main, 'luma-*']
 permissions:
@@ -42,7 +42,7 @@ jobs:
           gh release create "v$version-build$GITHUB_RUN_NUMBER" "build/$name" build/SHA256.txt \
             --target "$GITHUB_SHA" --title "映光 $version（构建 $GITHUB_RUN_NUMBER）" --notes-file build/notes.txt
       - name: Save verified unsigned IPA on a private build branch
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/luma-0.10-trained-camera')
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/luma-0.11-landscape')
         run: |
           set -euo pipefail
           cd build

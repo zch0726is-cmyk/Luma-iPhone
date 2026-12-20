@@ -154,6 +154,25 @@ final class VisionGuide {
         if ["sunset", "sunrise", "dusk", "twilight"].contains(where: { tags.contains($0) }) { stats.golden = max(stats.golden, 1) }
         if ["fog", "haze", "mist", "smog"].contains(where: { tags.contains($0) }) { stats.haze = 1 }
         if tags.contains("snow") { stats.snow = max(stats.snow, 0.8) }
+        // The five-way network is a specialist. Require outdoor evidence; prefer a specific
+        // Vision label to colour statistics. In particular, a white wall isn't snow.
+        let words = Set(tags.split { !$0.isLetter }.map(String.init))
+        func has(_ values: [String]) -> Bool { !words.isDisjoint(with: values) }
+        let outdoors = has(["outdoor","outdoors","landscape","sky","nature","scenery","valley","coast","field","horizon","sun","cloud","clouds"])
+        if r.people > 0 || has(["food","dish","meal","indoor","indoors","interior","room","document","screen"]) {
+            stats.scenery = 0
+            if r.people == 0 { stats.horizonConfidence = 0; stats.mirror = 0 }
+        } else if has(["sunset","sunrise","dusk","twilight"]) { stats.scenery = 1 }
+        else if has(["snow","snowy","glacier","iceberg"]) { stats.scenery = 2 }
+        else if has(["lake","ocean","river","coastline","waterfall","beach","sea","seashore"]) { stats.scenery = 4 }
+        else if has(["forest","woods","woodland","meadow","grassland"]) { stats.scenery = 3 }
+        else if has(["mountain","mountains","canyon","desert","cliff","ridge"]) { stats.scenery = 5 }
+        else if !outdoors || has(["building","city","street","architecture"]) { stats.scenery = 0 }
+        if stats.scenery > 0 {
+            stats.detailTarget = lmLayoutTarget(stats.scenery)
+            if stats.scenery == 1 { stats.golden = max(0.86, stats.golden) }
+            if stats.scenery == 2 { stats.snow = max(0.76, stats.snow) }
+        }
         r.photometry = stats
         r.light = Double(stats.mean)
         r.highlights = Double(stats.nearWhite)

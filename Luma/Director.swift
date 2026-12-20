@@ -19,6 +19,8 @@ struct Framing {
     var view: CGRect
     var keep: CGRect
     var label: String
+    var line: CGFloat? = nil
+    var aim: CGFloat? = nil
     var zoomable = true   // landscapes are re-framed by the crop only, never zoomed into
 }
 
@@ -48,15 +50,17 @@ enum Framer {
             let view = place(CGPoint(x: u.midX, y: u.midY), at: CGPoint(x: 0.5, y: 0.40), size: size)
             return Framing(view: view, keep: keep, label: "合影")
         }
-        // Landscape: the sky line goes on a third. In the reference set (Tests/bench) photographers
-        // gave the ground the larger share in 27 of 29 decisive cases, so ground-heavy is the default;
-        // the sky gets the room only when it is clearly richer than the ground or it is a sunset.
-        // A reflection is framed symmetrically on its axis.
-        // Saliency in a landscape often marks a broad scenic area rather than an object, so a confident
-        // sky line wins; only a compact subject (under 12% of the frame) is kept inside the crop.
-        if faces.isEmpty, let m = r.photometry, m.horizonConfidence > 0.5, m.horizon > 0.1, m.horizon < 0.9 {
-            let compact = r.subject.flatMap { $0.box.width * $0.box.height < 0.12 ? $0.box : nil }
-            return landscape(m, subject: compact)
+        // A sky boundary is not evidence of a landscape when a person occupies the frame.
+        if faces.isEmpty, r.people == 0, let m = r.photometry {
+            let compact = r.subject.flatMap { $0.box.width * $0.box.height < 0.24 ? $0.box : nil }
+            let strongReflection = m.mirror > 0.65 && m.mirrorAxis > 0.25 && m.mirrorAxis < 0.75
+            if strongReflection || (m.horizonConfidence > 0.52 && m.horizon > 0.1 && m.horizon < 0.9) {
+                return landscape(m, subject: compact)
+            }
+            // Forests and close ridges often lack a clean horizon. Don't chase one salient rock.
+            if m.scenery != 0 {
+                return Framing(view: unit, keep: unit, label: "风光 · 保留全景", zoomable: false)
+            }
         }
         guard let s = r.subject else { return nil }
         if s.face {
@@ -89,14 +93,38 @@ enum Framer {
     static func landscape(_ m: LMLight, subject: CGRect?) -> Framing {
         let mirror = m.mirror > 0.5 && m.mirrorAxis > 0.25 && m.mirrorAxis < 0.75
         let line = CGFloat(mirror ? m.mirrorAxis : m.horizon)
-        let skyFirst = m.skyDetail > 1.2 || (m.golden > 0.6 && m.skyDetail > 0.9)
+        let skyFirst = m.skyDetail > 1.2 || (m.golden > 0.6 && m.skyDetail > 0.9) || (m.scenery == 1 && m.skyDetail > 0.65)
         let t: CGFloat = mirror ? 0.5 : (skyFirst ? 2.0 / 3 : 1.0 / 3)
         let label = mirror ? "倒影对称" : (skyFirst ? "风光 · 天空为主" : "风光 · 地景为主")
         var keep = CGRect(x: 0.15, y: line - 0.04, width: 0.7, height: 0.08)
         if let b = subject { keep = keep.union(b.insetBy(dx: -b.width * 0.1, dy: -b.height * 0.1)) }
-        let size: CGFloat = 0.78
-        let view = abs(line - t) < 0.06 ? unit : CGRect(x: 0.5 - size / 2, y: line - t * size, width: size, height: size)
-        return Framing(view: view, keep: keep, label: label, zoomable: false)
+        // Compare the full photo to feasible crops. Preserve the subject and the texture
+        // distribution typical of the reference photos even when the skyline is off-centre.
+        func cost(_ box: CGRect) -> CGFloat {
+            let alignment = abs((line - box.minY) / box.height - t)
+            let lost = (1 - box.width) * (mirror ? 0.24 : 0.19)
+            let centre = (CGFloat(m.detailCentre) - box.minY) / box.height
+            let layout = m.scenery == 0 ? 0 : abs(centre - CGFloat(m.detailTarget)) * 0.31
+            var subjectCost: CGFloat = 0
+            if let subject {
+                let goal = side(subject.midX)
+                subjectCost = 0.20 * abs((subject.midX - box.minX) / box.width - goal)
+            }
+            return alignment + lost + layout + subjectCost
+        }
+        var view = unit
+        var best = cost(unit) - 0.018
+        if abs(line - t) >= 0.06 {
+            for step in 3...10 {
+                let size = 1 - CGFloat(step) * 0.02
+                let mid = subject.map { $0.midX - side($0.midX) * size } ?? (1-size)/2
+                let y = min(1-size, max(0, line-t*size))
+                let box = fit(CGRect(x: mid, y: y, width: size, height: size), keep: keep, minimum: 0.8)
+                let value = cost(box)
+                if value < best { view = box; best = value }
+            }
+        }
+        return Framing(view: view, keep: keep, label: label, line: line, aim: t, zoomable: false)
     }
 
     // The crop that gets as close to the view as the frame allows. Keeps every side at least
@@ -234,8 +262,35 @@ struct Plan {
             else if m.mirror > 0.5 && m.horizonConfidence > 0.3 { p.scene = "倒影" }
             else if !food && m.horizonConfidence > 0.5 && m.sky > 0.08 { p.scene = "风光" }
         }
+        if !human && !dark && !food, let m = r.photometry, m.scenery > 0, m.haze < 0.5, p.scene != "倒影" {
+            switch m.scenery {
+            case 1: p.scene = "晨昏"
+            case 2: p.scene = "雪景"
+            case 3: p.scene = "林野"
+            case 4: p.scene = "水岸"
+            case 5: p.scene = "山野"
+            default: break
+            }
+        }
         p.ev = r.photometry?.ev ?? (r.highlights > 0.14 ? -0.45 : (dark ? -0.25 : (human && r.light < 0.57 ? 0.25 : 0)))
         p.subject = r.subject
+        if !human, let frame = p.framing, !frame.zoomable {
+            if let line = frame.line, let aim = frame.aim {
+                let gap = aim - line
+                p.direction = abs(gap) < 0.055 ? "构图就位，保持水平" : (gap > 0 ? "镜头稍向上抬，多留天空" : "镜头稍向下压，多留前景")
+                if frame.label == "倒影对称" {
+                    p.direction = abs(gap) < 0.055 ? "倒影对称，保持水平" : (gap > 0 ? "稍向上抬，让水线居中" : "稍向下压，让水线居中")
+                }
+            } else { p.direction = "保留全景，轻点选择焦点" }
+            switch r.photometry?.scenery {
+            case 1: p.poses = ["让太阳避开画面正中", "用远处轮廓衬托晚霞"]
+            case 2: p.poses = ["保留雪面纹理，避开反光", "用深色前景衬托白雪"]
+            case 3: p.poses = ["让林间小径从角落延伸", "避开边缘零碎的树枝"]
+            case 4: p.poses = ["让岸线从角落延伸入画", "有倒影时把水线放在中央"]
+            default: p.poses = ["给山峰上方留些空间", "试着降低机位，带一点前景"]
+            }
+            return p
+        }
         if r.people > 1 {
             let bounds = r.faces.reduce(CGRect.null) { $0.union($1) }
             if !bounds.isNull && (bounds.minX < 0.06 || bounds.maxX > 0.94) {
@@ -314,6 +369,14 @@ struct Stabilizer {
         live = next
         if old.light != nil {
             live.ev = old.ev + (next.ev - old.ev) * (abs(next.ev - old.ev) > 0.4 ? 0.68 : 0.35)
+        }
+        // Smooth small chromatic fluctuations but do not carry a cast into a new scene.
+        if let previous = old.light, var meter = live.light, next.scene == old.scene,
+           abs(meter.mean-previous.mean) < 0.08, meter.motion < 0.38 {
+            meter.learnedWarm = 0.62*previous.learnedWarm + 0.38*meter.learnedWarm
+            meter.learnedGreen = 0.62*previous.learnedGreen + 0.38*meter.learnedGreen
+            meter.learnedEV = 0.5*previous.learnedEV + 0.5*meter.learnedEV
+            live.light = meter
         }
         // Ease the AI framing so zoom and crop do not chase every detection jitter.
         if let was = old.framing, var now = live.framing, was.label == now.label {
