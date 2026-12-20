@@ -593,6 +593,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
                 if !chosen.note.isEmpty { label += " · " + chosen.note }
                 if chosen.blink { label += " · 可能有人闭眼" }
+                if let t = chosen.taste { label += " · 审美 \(Int(((t + 1) * 50).rounded()))" }
                 self.lastSelection = label
                 self.saved = false
                 self.saveFailed = false

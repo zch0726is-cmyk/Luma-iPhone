@@ -108,7 +108,10 @@ final class VisionGuide {
                 motion = max(motion, min(1, Float(hypot(a.x-b.x, a.y-b.y)) * 9))
             }
         }
-        if still { r.sharp = sharpness(image, boxes: areas) }
+        if still {
+            r.sharp = sharpness(image, boxes: areas)
+            r.aesthetic = VisionGuide.aesthetic(handler)
+        }
         if !still && mode == .portrait && r.people > 0 {
             let person = VNGeneratePersonSegmentationRequest()
             person.qualityLevel = .balanced
@@ -132,6 +135,17 @@ final class VisionGuide {
         r.highlights = Double(stats.nearWhite)
         r.warm = stats.warmth > 0.09
         return stabilizer.feed(r)
+    }
+
+    // Apple's on-device aesthetics model (Vision, iOS 18+): blur, exposure, colour balance,
+    // composition and subject in one score from -1 to 1. Utility shots count as neutral at best.
+    static func aesthetic(_ handler: VNImageRequestHandler) -> Float? {
+        let taste = VNCalculateImageAestheticsScoresRequest()
+        guard (try? handler.perform([taste])) != nil, let o = taste.results?.first else { return nil }
+        return o.isUtility ? min(o.overallScore, 0) : o.overallScore
+    }
+    static func aesthetic(_ image: CGImage) -> Float? {
+        aesthetic(VNImageRequestHandler(cgImage: image, options: [:]))
     }
 
     // Eye contour height over width in pixels: about 0.3 open, under 0.12 closed.
