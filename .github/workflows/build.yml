@@ -1,5 +1,6 @@
 name: Build Luma
-# Pull request into main: build and run every check (shows on the PR).
+# Pull request into main (or into another luma-* branch for stacked changes): build and run every
+# check, shown on the PR. Built with the Xcode 27 image, so the app links the iOS 27 SDK.
 # Push to main (a merged PR): the same, then a GitHub Release with the unsigned IPA.
 # Manual run on any branch: the same, with the IPA saved on an ipa-* branch.
 on:
@@ -7,7 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'luma-*']
 permissions:
   contents: write
 concurrency:
@@ -16,7 +17,7 @@ concurrency:
 jobs:
   build:
     if: github.event.repository.private
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v6
