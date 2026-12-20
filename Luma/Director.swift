@@ -8,6 +8,130 @@ enum Look: String, CaseIterable, Identifiable {
     var title: String { String(rawValue.prefix(2)) }
 }
 
+enum Mode: String, CaseIterable, Identifiable {
+    case photo = "拍照", portrait = "人像"
+    var id: String { rawValue }
+}
+
+// What the AI wants the picture to be. Coordinates are the current portrait viewfinder,
+// top-left origin; a 3:4 view of the 3:4 frame is square in these units and may reach past 0...1.
+struct Framing {
+    var view: CGRect
+    var keep: CGRect
+    var label: String
+    var zoomable = true   // landscapes are re-framed by the crop only, never zoomed into
+}
+
+enum Framer {
+    static let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    private static func side(_ x: CGFloat) -> CGFloat {
+        abs(x - 0.5) < 0.12 ? 0.5 : (x < 0.5 ? 1.0 / 3 : 2.0 / 3)
+    }
+    private static func place(_ anchor: CGPoint, at t: CGPoint, size: CGFloat) -> CGRect {
+        let s = min(1.9, max(0.22, size))
+        return CGRect(x: anchor.x - t.x * s, y: anchor.y - t.y * s, width: s, height: s)
+    }
+
+    // Shot types follow common portrait practice: head-and-shoulders for portrait mode,
+    // half-length when only the upper body is visible, full length with room under the feet,
+    // a loose group with every face clear of the edges, and objects at about 60% of the frame.
+    static func ideal(_ r: Reading) -> Framing? {
+        let faces = r.faces
+        if faces.count >= 2 {
+            let u = faces.reduce(CGRect.null) { $0.union($1) }
+            let fw = faces.map { $0.width }.max() ?? 0.1
+            let fh = faces.map { $0.height }.max() ?? 0.1
+            let keep = CGRect(x: u.minX - fw * 0.8, y: u.minY - fh * 0.6,
+                              width: u.width + fw * 1.6, height: u.height + fh * 2.6)
+            let size = max(keep.width, keep.height) / 0.86
+            let view = place(CGPoint(x: u.midX, y: u.midY), at: CGPoint(x: 0.5, y: 0.40), size: size)
+            return Framing(view: view, keep: keep, label: "合影")
+        }
+        // Landscape: the sky line goes on a third. In the reference set (Tests/bench) photographers
+        // gave the ground the larger share in 27 of 29 decisive cases, so ground-heavy is the default;
+        // the sky gets the room only when it is clearly richer than the ground or it is a sunset.
+        // A reflection is framed symmetrically on its axis.
+        // Saliency in a landscape often marks a broad scenic area rather than an object, so a confident
+        // sky line wins; only a compact subject (under 12% of the frame) is kept inside the crop.
+        if faces.isEmpty, let m = r.photometry, m.horizonConfidence > 0.5, m.horizon > 0.1, m.horizon < 0.9 {
+            let compact = r.subject.flatMap { $0.box.width * $0.box.height < 0.12 ? $0.box : nil }
+            return landscape(m, subject: compact)
+        }
+        guard let s = r.subject else { return nil }
+        if s.face {
+            let face = s.box
+            let body = (s.keep ?? face).union(face)
+            let x = side(face.midX)
+            if r.mode == .portrait {
+                let keep = face.insetBy(dx: -face.width * 0.45, dy: -face.height * 0.35)
+                let view = place(CGPoint(x: face.midX, y: face.midY), at: CGPoint(x: x, y: 0.36), size: face.height / 0.21)
+                return Framing(view: view, keep: keep, label: "肖像特写")
+            }
+            if s.feet && body.height > face.height * 2.6 {
+                let top = face.minY - face.height * 0.35, bottom = body.maxY + face.height * 0.25
+                let size = min(1.9, max(0.22, (bottom - top) / 0.84))
+                let view = CGRect(x: body.midX - side(body.midX) * size, y: top - size * 0.07, width: size, height: size)
+                let keep = CGRect(x: body.minX - 0.02, y: top, width: body.width + 0.04, height: bottom - top)
+                return Framing(view: view, keep: keep, label: "全身")
+            }
+            let keep = body.insetBy(dx: -face.width * 0.3, dy: -face.height * 0.3)
+            let view = place(CGPoint(x: face.midX, y: face.midY), at: CGPoint(x: x, y: 0.30), size: face.height / 0.13)
+            return Framing(view: view, keep: keep, label: "半身")
+        }
+        let b = s.box
+        let keep = b.insetBy(dx: -b.width * 0.06, dy: -b.height * 0.06)
+        let view = place(CGPoint(x: b.midX, y: b.midY), at: CGPoint(x: side(b.midX), y: 0.5),
+                         size: max(b.width, b.height) / 0.62)
+        return Framing(view: view, keep: keep, label: "主体")
+    }
+
+    static func landscape(_ m: LMLight, subject: CGRect?) -> Framing {
+        let mirror = m.mirror > 0.5 && m.mirrorAxis > 0.25 && m.mirrorAxis < 0.75
+        let line = CGFloat(mirror ? m.mirrorAxis : m.horizon)
+        let skyFirst = m.skyDetail > 1.2 || (m.golden > 0.6 && m.skyDetail > 0.9)
+        let t: CGFloat = mirror ? 0.5 : (skyFirst ? 2.0 / 3 : 1.0 / 3)
+        let label = mirror ? "倒影对称" : (skyFirst ? "风光 · 天空为主" : "风光 · 地景为主")
+        var keep = CGRect(x: 0.15, y: line - 0.04, width: 0.7, height: 0.08)
+        if let b = subject { keep = keep.union(b.insetBy(dx: -b.width * 0.1, dy: -b.height * 0.1)) }
+        let size: CGFloat = 0.78
+        let view = abs(line - t) < 0.06 ? unit : CGRect(x: 0.5 - size / 2, y: line - t * size, width: size, height: size)
+        return Framing(view: view, keep: keep, label: label, zoomable: false)
+    }
+
+    // The crop that gets as close to the view as the frame allows. Keeps every side at least
+    // `minimum`, keeps the protected area inside, and does not bother with trims under 5%.
+    static func fit(_ v: CGRect, keep: CGRect, minimum: CGFloat) -> CGRect {
+        let k = keep.intersection(unit)
+        let need = k.isNull ? 0 : max(k.width, k.height) + 0.02
+        let s = min(1, max(minimum, v.width, need))
+        if s > 0.95 { return unit }
+        var x = v.midX - s / 2, y = v.midY - s / 2
+        if !k.isNull {
+            x = max(min(x, k.minX - 0.01), k.maxX + 0.01 - s)
+            y = max(min(y, k.minY - 0.01), k.maxY + 0.01 - s)
+        }
+        x = min(max(0, x), 1 - s)
+        y = min(max(0, y), 1 - s)
+        return CGRect(x: x, y: y, width: s, height: s)
+    }
+
+    // Zoom (display units) that best realises the view. The zoom is centred, so it is held back
+    // whenever going further would push the protected area out of the frame.
+    static func zoom(for f: Framing, current: CGFloat, range: ClosedRange<CGFloat>, lenses: [CGFloat]) -> CGFloat {
+        var target = current / max(0.05, f.view.height)
+        let k = f.keep
+        let reach = max(abs(k.minX - 0.5), abs(k.maxX - 0.5), abs(k.minY - 0.5), abs(k.maxY - 0.5))
+        var limit = range.upperBound
+        if reach > 0.02 { limit = min(limit, max(current, current * 0.5 / (reach + 0.03))) }
+        target = min(limit, max(range.lowerBound, target))
+        // Prefer a native lens when it is close: optical quality beats an exact match.
+        if let lens = lenses.min(by: { abs($0 / target - 1) < abs($1 / target - 1) }),
+           abs(lens / target - 1) < 0.12, lens >= range.lowerBound, lens <= limit { target = lens }
+        return target
+    }
+}
+
 struct Subject {
     // Coordinates use the portrait viewfinder's top-left origin. All values in 0...1.
     var box: CGRect
@@ -31,12 +155,20 @@ struct Reading {
     var photometry: LMLight?
     var faces: [CGRect] = []
     var quality: Float?
+    // Stills only. Lowest eye openness among faces (0 closed, 1 open) and subject sharpness.
+    var eyes: Float?
+    var sharp: Float?
+    var mode = Mode.photo
+    // Live portrait preview: person mask from Vision, same geometry as the frame.
+    var mask: CGImage?
 }
 
 struct Plan {
     var light: LMLight?
     var faces: [CGRect] = []
     var quality: Float?
+    var eyes: Float?
+    var sharp: Float?
     var people = 0
     var moving: Bool { (light?.motion ?? 0) > 0.54 }
     var advice: String {
@@ -55,12 +187,23 @@ struct Plan {
     var direction = "让主体进入画面"
     var poses = ["留一点环境，交代故事发生的地方"]
     var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+    var framing: Framing?
+    var mask: CGImage?
+    // The crop used when AI framing is on: the AI view, limited to what the frame holds.
+    var aiCrop: CGRect {
+        guard let f = framing, !moving else { return crop }
+        return Framer.fit(f.view, keep: f.keep, minimum: 0.7)
+    }
 
     static func make(_ r: Reading) -> Plan {
         var p = Plan()
+        p.framing = Framer.ideal(r)
+        p.mask = r.mask
         p.light = r.photometry
         p.faces = r.faces
         p.quality = r.quality
+        p.eyes = r.eyes
+        p.sharp = r.sharp
         p.people = r.people
         let dark = r.photometry.map { $0.dark != 0 } ?? (r.light < 0.23)
         let sky = ["sea", "lake", "sky", "beach", "mountain", "water", "landscape", "forest", "plant", "flower"].contains { r.labels.contains($0) }
@@ -75,11 +218,16 @@ struct Plan {
         else if city { p.scene = "街景" }
         else { p.scene = r.warm ? "暖光" : "日常" }
 
-        if dark && human { p.look = .amber }
-        else if dark { p.look = .neon }
-        else if human || food || r.warm { p.look = .amber }
-        else if sky { p.look = .tide }
-        else if city && r.highlights > 0.09 { p.look = .clear }
+        // AI colour: no scene filters. Every picture gets the measured correction (white balance,
+        // levels, contrast, vibrance from Light.h), which leaves good pictures nearly untouched.
+        p.look = .clear
+        if !human && !dark, let m = r.photometry {
+            if m.snow > 0.5 { p.scene = "雪景" }
+            else if m.golden > 0.6 && (sky || m.horizonConfidence > 0.5) { p.scene = "日落" }
+            else if m.haze > 0.5 { p.scene = "雾景" }
+            else if m.mirror > 0.5 && m.horizonConfidence > 0.3 { p.scene = "倒影" }
+            else if !food && m.horizonConfidence > 0.5 && m.sky > 0.08 { p.scene = "风光" }
+        }
         p.ev = r.photometry?.ev ?? (r.highlights > 0.14 ? -0.45 : (dark ? -0.25 : (human && r.light < 0.57 ? 0.25 : 0)))
         p.subject = r.subject
         if r.people > 1 {
@@ -160,6 +308,14 @@ struct Stabilizer {
         live = next
         if old.light != nil {
             live.ev = old.ev + (next.ev - old.ev) * (abs(next.ev - old.ev) > 0.4 ? 0.68 : 0.35)
+        }
+        // Ease the AI framing so zoom and crop do not chase every detection jitter.
+        if let was = old.framing, var now = live.framing, was.label == now.label {
+            let k: CGFloat = 0.4
+            let v = now.view, w = was.view
+            now.view = CGRect(x: w.minX + (v.minX - w.minX) * k, y: w.minY + (v.minY - w.minY) * k,
+                              width: w.width + (v.width - w.width) * k, height: w.height + (v.height - w.height) * k)
+            live.framing = now
         }
         if count < 2 && old.scene != "取景" {
             live.scene = old.scene

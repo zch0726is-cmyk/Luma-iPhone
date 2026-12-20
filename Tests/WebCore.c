@@ -7,7 +7,7 @@ unsigned char *buffer(void){return rgba;}
 void region(int i,float x,float y,float w,float h){if(i>=0 && i<8)boxes[i]=(LMRegion){x,y,w,h};}
 float *measure(int w,int h,int n,int faces,float iso,float duration,float motion){
     if(w>0 && h>0 && w<=2048 && h<=2048)
-        meter=lmMeasure(rgba,w,h,boxes,n,faces,iso,duration,motion);
+        meter=lmMeasure(rgba,w,h,boxes,n,faces,iso,duration,motion,0);
     return &meter.mean;
 }
 int flags(void){return 2*meter.dark+meter.backlit;}

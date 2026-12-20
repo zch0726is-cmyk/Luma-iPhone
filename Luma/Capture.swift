@@ -1,27 +1,37 @@
 import AVFoundation
 import Combine
+import CoreMotion
 import CoreImage
 import UIKit
 import Photos
 
 struct Options {
+    var mode = Mode.photo
+    var aperture: Float = 2.8
+    var ai = true          // AI framing: zoom, lens and crop
+    var level = true       // straighten small tilts
     var bestShot = true
-    var look = Look.auto
-    var crop = true
-    var grain = true
+    var look = Look.auto   // .auto = AI colour, .clear = no grading
+    var grain = false      // off by default: accuracy first
     var original = false
     var flash = false
 }
 
+enum ZoomOwner { case ai, user, off }
+
 struct Meter {
     var plan = Plan()
     var zoom: CGFloat = 1
+    var minZoom: CGFloat = 1
     var lenses: [CGFloat] = [1]
     var iso = 0
     var speed = 0
     var bias: Float = 0
     var front = false
     var flash = false
+    var depth = false
+    var director = ZoomOwner.ai
+    var roll: Double?
 }
 
 final class Finder: ObservableObject {
@@ -37,10 +47,21 @@ final class Capture: NSObject, ObservableObject {
     @Published private(set) var fullscreen = false
     @Published private(set) var last: Data?
     @Published private(set) var saved = false
+    @Published private(set) var saveFailed = false
+    @Published private(set) var developing = 0     // photos still being processed in the background
+    @Published private(set) var lastOriginal: Data?
     @Published var problem: String?
     @Published var notice: String?
     @Published var options = Options() {
-        didSet { let value = options; queue.async { self.settings = value } }
+        didSet {
+            let value = options, modeChanged = options.mode != oldValue.mode, aiChanged = options.ai != oldValue.ai
+            queue.async {
+                self.settings = value
+                if modeChanged { self.applyMode() }
+                if aiChanged || modeChanged { self.userZoom = false; self.aiSteady = 0 }
+                if let d = self.input?.device { self.publish(d) }
+            }
+        }
     }
 
     private let queue = DispatchQueue(label: "luma.camera", qos: .userInitiated)
@@ -69,11 +90,23 @@ final class Capture: NSObject, ObservableObject {
         let started: Double
         let limit: Int
         let zoom: CGFloat
-        var id: Int64 = -1
-        var frames = [Data]()
+        var ids: [Int64] = []
+        var outstanding = Set<Int64>()
+        var frames = [Int64: Data]()
         var tries = 0
+        var stopped = false
+        // Later frames only count while the scene can still be the same moment.
+        var window: Double { 0.5 + 0.45 * Double(limit - 1) }
     }
     private var pending: Burst?
+    private var responsive = false
+    private let motion = CMMotionManager()
+    // AI framing state. userZoom: the user took over the zoom; AI waits until they hand it back.
+    private var userZoom = false
+    private var aiSteady = 0
+    private var aiLast = 0.0
+    private var aiTarget: CGFloat?
+    private var stops: [CGFloat] = [1]
     private var manualUntil = 0.0
     private var requested = false
     private var tokens: [NSObjectProtocol] = []
@@ -99,10 +132,15 @@ final class Capture: NSObject, ObservableObject {
         queue.async {
             self.requested = active
             if !active {
+                if self.motion.isDeviceMotionActive { self.motion.stopDeviceMotionUpdates() }
                 if self.session.isRunning { self.session.stopRunning() }
                 self.resetGuide()
                 return
             }
+            #if targetEnvironment(simulator)
+            self.start()
+            return
+            #endif
             if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
                 AVCaptureDevice.requestAccess(for: .video) { _ in self.queue.async { self.start() } }
             } else { self.start() }
@@ -111,6 +149,10 @@ final class Capture: NSObject, ObservableObject {
 
     private func start() {
         guard requested else { return }
+        #if targetEnvironment(simulator)
+        startDemo()
+        return
+        #endif
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             report("请在系统设置中允许「映光」使用相机")
             return
@@ -118,6 +160,10 @@ final class Capture: NSObject, ObservableObject {
         do {
             if input == nil { try configure(front: false) }
             if !session.isRunning { session.startRunning() }
+            if motion.isDeviceMotionAvailable && !motion.isDeviceMotionActive {
+                motion.deviceMotionUpdateInterval = 1.0 / 60
+                motion.startDeviceMotionUpdates()
+            }
             guard session.isRunning else { throw Failure.configuration }
             DispatchQueue.main.async { self.problem = nil; self.ready = true }
         } catch { report("无法启动相机，请在有摄像头的 iPhone 上重试") }
@@ -140,7 +186,7 @@ final class Capture: NSObject, ObservableObject {
     }
 
     private func configure(front: Bool) throws {
-        let types: [AVCaptureDevice.DeviceType] = front ? [.builtInWideAngleCamera, .builtInTrueDepthCamera] :
+        let types: [AVCaptureDevice.DeviceType] = front ? [.builtInTrueDepthCamera, .builtInWideAngleCamera] :
             [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
         let position: AVCaptureDevice.Position = front ? .front : .back
         guard let d = types.compactMap({ AVCaptureDevice.default($0, for: .video, position: position) }).first else { throw Failure.noDevice }
@@ -167,6 +213,12 @@ final class Capture: NSObject, ObservableObject {
         }
         input = newInput
         photo.maxPhotoQualityPrioritization = .quality
+        // Zero shutter lag takes the frame from the moment of the press, not after the delay.
+        // Responsive capture lets the next best-shot frame start while the previous one processes.
+        if photo.isZeroShutterLagSupported { photo.isZeroShutterLagEnabled = true }
+        if photo.isResponsiveCaptureSupported { photo.isResponsiveCaptureEnabled = true }
+        responsive = photo.isResponsiveCaptureEnabled
+        configureDepth()
         let dimensions = d.activeFormat.supportedMaxPhotoDimensions
         let sizes = dimensions.sorted { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
         if let size = sizes.filter({ Int($0.width) * Int($0.height) <= 25_000_000 }).last ?? sizes.first {
@@ -187,6 +239,8 @@ final class Capture: NSObject, ObservableObject {
             if session.canAddControl(slider) { session.addControl(slider) }
         }
         resetGuide()
+        userZoom = false
+        aiTarget = nil
         setZoom(1)
         if (try? d.lockForConfiguration()) != nil {
             defer { d.unlockForConfiguration() }
@@ -195,6 +249,31 @@ final class Capture: NSObject, ObservableObject {
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
         }
         publish(d)
+    }
+
+    // Portrait needs depth and the portrait matte from the photo output. Changing it reconfigures
+    // the session briefly, so it only happens on a mode switch or a lens flip.
+    private func configureDepth() {
+        let want = settings.mode == .portrait
+        if photo.isDepthDataDeliverySupported { photo.isDepthDataDeliveryEnabled = want }
+        let matte = want && photo.isDepthDataDeliveryEnabled && photo.isPortraitEffectsMatteDeliverySupported
+        if photo.isPortraitEffectsMatteDeliverySupported { photo.isPortraitEffectsMatteDeliveryEnabled = matte }
+    }
+    private func applyMode() {
+        guard input != nil else { return }
+        session.beginConfiguration()
+        configureDepth()
+        session.commitConfiguration()
+        resetGuide()
+    }
+
+    func resumeAI() {
+        queue.async {
+            self.userZoom = false
+            self.aiSteady = 0
+            self.aiLast = 0
+            if let d = self.input?.device { self.publish(d) }
+        }
     }
 
     func flip() {
@@ -207,11 +286,23 @@ final class Capture: NSObject, ObservableObject {
         }
     }
 
-    func zoom(_ value: CGFloat) { queue.async { if self.pending == nil { self.setZoom(value) } } }
+    // Pinch, lens buttons and the Camera Control all hand the zoom to the user.
+    func zoom(_ value: CGFloat) {
+        queue.async {
+            guard self.pending == nil else { return }
+            self.userZoom = true
+            self.aiTarget = nil
+            let before = self.lastZoom
+            self.setZoom(value)
+            if abs(before - self.lastZoom) > 0.1 { self.resetGuide() }
+            if let d = self.input?.device { self.publish(d) }
+        }
+    }
     private func setZoom(_ value: CGFloat) {
         guard let d = input?.device, (try? d.lockForConfiguration()) != nil else { return }
         defer { d.unlockForConfiguration() }
         d.videoZoomFactor = min(d.maxAvailableVideoZoomFactor, max(d.minAvailableVideoZoomFactor, value / d.displayVideoZoomFactorMultiplier))
+        lastZoom = d.videoZoomFactor
     }
 
     func tap(_ p: CGPoint) {
@@ -250,6 +341,7 @@ final class Capture: NSObject, ObservableObject {
                 nextFocus = now + (p.moving ? 0.34 : 0.95)
             }
         }
+        direct(p, device: d, now: now)
         if now > nextEV && !d.isAdjustingExposure && abs(d.exposureTargetBias - p.ev) > 0.10 && (try? d.lockForConfiguration()) != nil {
             let limited = d.exposureTargetBias + min(0.28, max(-0.28, p.ev - d.exposureTargetBias))
             let ev = min(d.maxExposureTargetBias, max(d.minExposureTargetBias, limited))
@@ -258,6 +350,37 @@ final class Capture: NSObject, ObservableObject {
             nextEV = now + 0.65
         }
         publish(d)
+    }
+
+    // AI framing: move the zoom (and with it the lens on multi-camera iPhones) toward the view the
+    // framing engine wants. Changes need three agreeing readings, at least 18%, and 1.6 s apart.
+    // Moving subjects only get large corrections. The final position is done by the still crop.
+    private func direct(_ p: Plan, device d: AVCaptureDevice, now: Double) {
+        guard settings.ai, !userZoom, !d.isRampingVideoZoom, let f = p.framing, f.zoomable else { aiSteady = 0; return }
+        let m = d.displayVideoZoomFactorMultiplier
+        let current = d.videoZoomFactor * m
+        let low = d.minAvailableVideoZoomFactor * m
+        // AI never goes past twice the longest lens (the front camera only crops).
+        // Portrait stays optical so depth and detail hold up.
+        let longest = stops.max() ?? 1
+        let ceiling = d.position == .front ? low : (settings.mode == .portrait ? longest : longest * 2)
+        let high = max(low, min(d.maxAvailableVideoZoomFactor * m, ceiling))
+        let target = Framer.zoom(for: f, current: current, range: low...high, lenses: stops)
+        let change = abs(log(target / current))
+        guard change > log(1.18) else { aiSteady = 0; return }
+        aiSteady += 1
+        guard aiSteady >= 3, now - aiLast > 1.6, !p.moving || change > log(1.6),
+              (try? d.lockForConfiguration()) != nil else { return }
+        d.ramp(toVideoZoomFactor: target / m, withRate: 2.4)
+        d.unlockForConfiguration()
+        aiTarget = target / m
+        aiLast = now
+        aiSteady = 0
+    }
+
+    private func roll() -> Double? {
+        guard let g = motion.deviceMotion?.gravity, abs(g.z) < 0.8 else { return nil }
+        return atan2(g.x, -g.y)
     }
 
     private func publish(_ d: AVCaptureDevice) {
@@ -270,8 +393,12 @@ final class Capture: NSObject, ObservableObject {
         }
         let duration = d.exposureDuration.seconds
         let speed = duration.isFinite && duration > 0 ? max(1, Int((1 / duration).rounded())) : 0
-        let value = Meter(plan: plan, zoom: d.videoZoomFactor * m, lenses: stops, iso: Int(max(0,d.iso)),
-                          speed: speed, bias: d.exposureTargetBias, front: d.position == .front, flash: d.hasFlash)
+        self.stops = stops
+        let director: ZoomOwner = !settings.ai ? .off : (userZoom ? .user : .ai)
+        let value = Meter(plan: plan, zoom: d.videoZoomFactor * m, minZoom: d.minAvailableVideoZoomFactor * m,
+                          lenses: stops, iso: Int(max(0,d.iso)), speed: speed, bias: d.exposureTargetBias,
+                          front: d.position == .front, flash: d.hasFlash, depth: photo.isDepthDataDeliveryEnabled,
+                          director: director, roll: roll())
         DispatchQueue.main.async { self.meter = value }
     }
 }
@@ -285,7 +412,11 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
         let image = Recipe.portrait(CIImage(cvPixelBuffer: buffer))
         let factor = min(1, 1080 / image.extent.height)
         let small = image.transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-        if abs(lastZoom - d.videoZoomFactor) > 0.1 {
+        if !d.isRampingVideoZoom && abs(lastZoom - d.videoZoomFactor) > 0.1 {
+            // A change we did not ask for came from the Camera Control slider: the user is zooming.
+            if let t = aiTarget, abs(t - d.videoZoomFactor) > 0.05 { userZoom = true }
+            if aiTarget == nil && !userZoom && settings.ai && pending == nil { userZoom = true }
+            aiTarget = nil
             lastZoom = d.videoZoomFactor
             resetGuide()
             publish(d)
@@ -293,10 +424,14 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
         if !reading && now > nextAnalysis {
             reading = true
             nextAnalysis = now + (hot ? 1.2 : (plan.moving ? 0.23 : 0.36))
-            let token = generation, reader = guide
+            let token = generation, reader = guide, mode = settings.mode
             let iso = d.iso, seconds = Float(d.exposureDuration.seconds)
+            // Effective offset of this frame from the device's own exposure: the bias we set plus
+            // whatever is still settling. Lets the meter compute an absolute target.
+            let offset = d.exposureTargetOffset
+            let bias = min(2, max(-2, d.exposureTargetBias + (offset.isFinite ? offset : 0)))
             analysis.async {
-                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds) }
+                let result = autoreleasepool { try? reader.read(small, iso: iso, seconds: seconds, bias: bias, mode: mode) }
                 self.queue.async {
                     self.reading = false
                     guard token == self.generation, self.requested else { return }
@@ -310,7 +445,11 @@ extension Capture: AVCaptureVideoDataOutputSampleBufferDelegate {
             previewRecipe = Recipe(choice: settings.look, plan: plan)
         }
         guard let recipe = previewRecipe else { return }
-        let display = recipe.render(small, final: false)
+        var source = small
+        if settings.mode == .portrait, let person = plan.mask {
+            source = Bokeh.preview(small, person: person, aperture: settings.aperture)
+        }
+        let display = recipe.render(source, final: false)
         if let frame = preview.createCGImage(display, from: display.extent) {
             frameInFlight = true
             DispatchQueue.main.async {
@@ -332,9 +471,15 @@ extension Capture: AVCaptureSessionControlsDelegate {
     }
 }
 extension Capture: AVCapturePhotoCaptureDelegate {
+    // `busy` covers only the sensor: once the frames are in, the next shot can start while earlier
+    // ones are processed in order on the processor queue (at most three waiting, to bound memory).
     func shoot() {
-        guard ready && !busy else { return }
+        guard ready && !busy && developing < 3 else { return }
         busy = true
+        #if targetEnvironment(simulator)
+        demoShoot()
+        return
+        #endif
         queue.async {
             guard self.session.isRunning, let d = self.input?.device else { self.failed(); return }
             let opts = self.settings
@@ -342,15 +487,40 @@ extension Capture: AVCapturePhotoCaptureDelegate {
             let fresh = now - self.lastReading < 0.85
             let p = fresh ? self.plan : Plan()
             let seconds = Float(d.exposureDuration.seconds)
-            let canPair = opts.bestShot && !opts.flash && fresh && (p.moving || !p.faces.isEmpty)
+            let canPair = opts.bestShot && opts.mode == .photo && !opts.flash && fresh && (p.moving || !p.faces.isEmpty)
                 && p.light?.dark == 0 && d.iso < 950 && seconds > 0 && seconds < 0.034
                 && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
                 && !ProcessInfo.processInfo.isLowPowerModeEnabled
             let info = SequenceInfo(preview: p, options: opts, mirror: d.position == .front, iso: d.iso,
-                                    seconds: seconds, allowCrop: opts.crop && fresh && !p.moving && now > self.manualUntil)
-            self.pending = Burst(info: info, started: now, limit: canPair ? 2 : 1, zoom: d.videoZoomFactor)
-            self.requestFrame()
+                                    seconds: seconds, allowCrop: opts.ai && fresh && !p.moving && now > self.manualUntil,
+                                    roll: self.roll())
+            // Groups blink more: with three or more people take a third frame.
+            let crowd = max(p.people, p.faces.count) >= 3
+            let limit = canPair ? (crowd ? 3 : 2) : 1
+            // Slow shutter on a still scene: wait (briefly) for the hands to settle after the press.
+            let steady = !p.moving && limit == 1 && !opts.flash && seconds >= 1.0 / 30
+            self.whenSteady(until: steady ? now + 0.45 : now) {
+                guard self.session.isRunning, let d = self.input?.device else { self.failed(); return }
+                self.pending = Burst(info: info, started: CACurrentMediaTime(), limit: limit, zoom: d.videoZoomFactor)
+                self.requestFrame()
+            }
         }
+    }
+
+    private func whenSteady(until deadline: Double, _ go: @escaping () -> Void) {
+        let spin = motion.deviceMotion.map { r -> Double in
+            let v = r.rotationRate
+            return (v.x * v.x + v.y * v.y + v.z * v.z).squareRoot()
+        } ?? 0
+        if spin < 0.045 || CACurrentMediaTime() >= deadline { go(); return }
+        queue.asyncAfter(deadline: .now() + 0.016) { self.whenSteady(until: deadline, go) }
+    }
+
+    private func canContinue(_ shot: Burst) -> Bool {
+        guard !shot.stopped, shot.tries < shot.limit, requested, session.isRunning, !session.isInterrupted,
+              CACurrentMediaTime() - shot.started < shot.window,
+              let d = input?.device, abs(shot.zoom - d.videoZoomFactor) < 0.04 else { return false }
+        return ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
     }
 
     private func requestFrame() {
@@ -359,7 +529,12 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         spec.maxPhotoDimensions = photo.maxPhotoDimensions
         spec.photoQualityPrioritization = shot.info.preview.moving && shot.info.preview.light?.dark == 0 ? .balanced : .quality
         if shot.info.options.flash && photo.supportedFlashModes.contains(.auto) { spec.flashMode = .auto }
-        shot.id = spec.uniqueID
+        if shot.info.options.mode == .portrait && photo.isDepthDataDeliveryEnabled {
+            spec.isDepthDataDeliveryEnabled = true
+            spec.isPortraitEffectsMatteDeliveryEnabled = photo.isPortraitEffectsMatteDeliveryEnabled
+        }
+        shot.ids.append(spec.uniqueID)
+        shot.outstanding.insert(spec.uniqueID)
         shot.tries += 1
         pending = shot
         photo.capturePhoto(with: spec, delegate: self)
@@ -373,44 +548,68 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         guard error == nil, let bytes = photo.fileDataRepresentation() else { return }
         let id = photo.resolvedSettings.uniqueID
         queue.async {
-            guard self.pending?.id == id else { return }
-            self.pending?.frames.append(bytes)
+            guard self.pending?.outstanding.contains(id) == true else { return }
+            self.pending?.frames[id] = bytes
+        }
+    }
+
+    // Shutter has fired. With responsive capture the next frame can start right away.
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        let id = resolvedSettings.uniqueID
+        queue.async {
+            guard self.responsive, let shot = self.pending, shot.ids.last == id, self.canContinue(shot) else { return }
+            self.requestFrame()
         }
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         let id = resolvedSettings.uniqueID
         queue.async {
-            guard let shot = self.pending, shot.id == id else { return }
-            if error == nil, shot.tries < shot.limit, self.requested, self.session.isRunning,
-               !self.session.isInterrupted, CACurrentMediaTime() - shot.started < 0.85,
-               let d = self.input?.device, abs(shot.zoom - d.videoZoomFactor) < 0.04,
-               ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue {
+            guard var shot = self.pending, shot.outstanding.contains(id) else { return }
+            shot.outstanding.remove(id)
+            if error != nil { shot.stopped = true }
+            self.pending = shot
+            if !self.responsive && self.canContinue(shot) {
                 self.requestFrame()
                 return
             }
+            guard shot.outstanding.isEmpty else { return }
             self.pending = nil
-            guard !shot.frames.isEmpty else { self.failed(); return }
-            self.processor.async {
-                let chosen = autoreleasepool { self.developer.develop(shot.frames, info: shot.info) }
-                DispatchQueue.main.async {
-                    self.last = chosen.photo
-                    self.lastSelection = chosen.count == 2 ? "两张优选 · 第\(chosen.number)张" : "单张拍摄"
-                    self.saved = false
-                    let backup = shot.info.options.original && !chosen.fallback ? chosen.original : nil
-                    self.save(chosen.photo, original: backup, fallback: chosen.fallback)
-                }
+            let frames = shot.ids.compactMap { shot.frames[$0] }
+            guard !frames.isEmpty else { self.failed(); return }
+            self.finish(frames, info: shot.info)
+        }
+    }
+
+    private func finish(_ frames: [Data], info: SequenceInfo) {
+        DispatchQueue.main.async { self.busy = false; self.developing += 1 }
+        processor.async {
+            let chosen = autoreleasepool { self.developer.develop(frames, info: info) }
+            DispatchQueue.main.async {
+                self.developing = max(0, self.developing - 1)
+                self.last = chosen.photo
+                self.lastOriginal = chosen.original
+                let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
+                var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
+                if !chosen.note.isEmpty { label += " · " + chosen.note }
+                if chosen.blink { label += " · 可能有人闭眼" }
+                self.lastSelection = label
+                self.saved = false
+                self.saveFailed = false
+                let backup = info.options.original && !chosen.fallback ? chosen.original : nil
+                self.save(chosen.photo, original: backup, fallback: chosen.fallback)
             }
         }
     }
+
     func retrySave() {
-        if let last, !busy && !saved { busy = true; save(last, original: nil, fallback: false) }
+        if let last, !saved { save(last, original: nil, fallback: false) }
     }
     private func save(_ result: Data, original: Data?, fallback: Bool) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.busy = false
+                    self.saveFailed = true
                     self.notice = "未获相册权限，请点左下角导出照片"
                 }
                 return
@@ -422,8 +621,8 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 }
             }, completionHandler: { ok, _ in
                 DispatchQueue.main.async {
-                    self.busy = false
                     self.saved = ok
+                    self.saveFailed = !ok
                     if !ok { self.notice = "保存失败，请点左下角导出照片" }
                     else if fallback { self.notice = "调色失败，已保存原片" }
                     else { self.notice = original == nil ? "已存入照片" : "成片和原片已存入照片" }
@@ -433,3 +632,101 @@ extension Capture: AVCapturePhotoCaptureDelegate {
     }
 }
 
+
+
+#if targetEnvironment(simulator)
+// The Simulator has no camera. A drawn dusk landscape runs through the same analysis, framing
+// and preview pipeline so the interface can be checked; CI screenshots it (screens.yml).
+extension Capture {
+    private static let demoScene: CIImage = {
+        let w = 810, h = 1080
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return CIImage.empty() }
+        c.translateBy(x: 0, y: CGFloat(h)); c.scaleBy(x: 1, y: -1)   // draw top-down
+        let W = CGFloat(w), H = CGFloat(h), horizon = H * 0.47, shore = H * 0.62
+        func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(colorSpace: space, components: [r, g, b, 1])! }
+        if let sky = CGGradient(colorsSpace: space, colors: [rgb(0.36, 0.50, 0.70), rgb(0.72, 0.66, 0.70), rgb(0.98, 0.80, 0.62)] as CFArray,
+                                locations: [0, 0.6, 1]) {
+            c.drawLinearGradient(sky, start: .zero, end: CGPoint(x: 0, y: horizon), options: [])
+        }
+        if let sun = CGGradient(colorsSpace: space, colors: [rgb(1, 0.88, 0.7), CGColor(colorSpace: space, components: [1, 0.7, 0.5, 0])!] as CFArray,
+                                locations: [0, 1]) {
+            c.drawRadialGradient(sun, startCenter: CGPoint(x: W * 0.64, y: horizon - 40), startRadius: 0,
+                                 endCenter: CGPoint(x: W * 0.64, y: horizon - 40), endRadius: 210, options: [])
+        }
+        func ridge(_ base: CGFloat, _ amp: CGFloat, _ f: CGFloat, _ color: CGColor, bottom: CGFloat) {
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: 0, y: bottom))
+            for x in stride(from: CGFloat(0), through: W, by: 4) {
+                let y = base - amp * (0.6 * sin(x * f) + 0.3 * sin(x * f * 2.7 + 1.3) + 0.1 * sin(x * f * 7.1))
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addLine(to: CGPoint(x: W, y: bottom)); path.closeSubpath()
+            c.addPath(path); c.setFillColor(color); c.fillPath()
+        }
+        ridge(horizon - 30, 70, 0.006, rgb(0.55, 0.52, 0.60), bottom: horizon + 2)
+        ridge(horizon - 4, 46, 0.011, rgb(0.36, 0.34, 0.40), bottom: horizon + 2)
+        // Still water: the sky and ridges mirrored and darkened.
+        if let top = c.makeImage()?.cropping(to: CGRect(x: 0, y: 0, width: w, height: Int(horizon))) {
+            c.saveGState()
+            c.translateBy(x: 0, y: horizon * 2); c.scaleBy(x: 1, y: -1)
+            c.setAlpha(0.72)
+            c.draw(top, in: CGRect(x: 0, y: 0, width: W, height: horizon))
+            c.restoreGState()
+            c.setFillColor(CGColor(colorSpace: space, components: [0.10, 0.16, 0.24, 0.25])!)
+            c.fill(CGRect(x: 0, y: horizon, width: W, height: shore - horizon + 200))
+        }
+        ridge(shore + 30, 22, 0.009, rgb(0.27, 0.29, 0.24), bottom: H)
+        c.setStrokeColor(rgb(0.36, 0.38, 0.30)); c.setLineWidth(2)
+        for i in 0..<60 {
+            let x = CGFloat(i) * W / 60 + CGFloat((i * 37) % 11)
+            c.move(to: CGPoint(x: x, y: H)); c.addLine(to: CGPoint(x: x + CGFloat(i % 5) - 2, y: H - 60 - CGFloat((i * 53) % 90)))
+        }
+        c.strokePath()
+        guard let image = c.makeImage() else { return CIImage.empty() }
+        return CIImage(cgImage: image)
+    }()
+
+    // Shutter in the Simulator: the drawn scene goes through the real development and save path.
+    func demoShoot() {
+        queue.async {
+            let opts = self.settings
+            let info = SequenceInfo(preview: self.plan, options: opts, mirror: false, iso: 50, seconds: 1.0 / 250,
+                                    allowCrop: opts.ai, roll: 0.03)
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let jpeg = self.preview.jpegRepresentation(of: Capture.demoScene, colorSpace: space, options: [:]) else {
+                self.failed(); return
+            }
+            self.queue.asyncAfter(deadline: .now() + 0.25) { self.finish([jpeg], info: info) }
+        }
+    }
+
+    func startDemo() {
+        DispatchQueue.main.async { self.problem = nil; self.ready = true }
+        demoTick()
+    }
+
+    private func demoTick() {
+        guard requested else { return }
+        let frame = Capture.demoScene
+        if let p = try? guide.read(frame, iso: 50, seconds: 1.0 / 250, mode: settings.mode) {
+            plan = p
+            let director: ZoomOwner = settings.ai ? .ai : .off
+            let value = Meter(plan: p, zoom: 1, minZoom: 0.5, lenses: [0.5, 1, 2, 5], iso: 50, speed: 250,
+                              bias: p.ev, front: false, flash: true, depth: false, director: director, roll: 0.004)
+            DispatchQueue.main.async { self.meter = value }
+        }
+        if previewRecipe?.look != settings.look || previewRecipe == nil {
+            previewRecipe = Recipe(choice: settings.look, plan: plan)
+        }
+        if let recipe = previewRecipe {
+            let display = recipe.render(frame, final: false)
+            if let image = preview.createCGImage(display, from: display.extent) {
+                DispatchQueue.main.async { self.finder.frame = image }
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 0.5) { self.demoTick() }
+    }
+}
+#endif
