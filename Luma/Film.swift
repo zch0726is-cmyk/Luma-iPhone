@@ -323,10 +323,12 @@ final class Developer {
         let recipe = Recipe(choice: options.look, plan: plan, trim: trim, grain: options.grain, final: true)
         let photo = recipe.render(upright, final: true)
         let out = Developer.encode(photo, like: bytes, context: context)
-        var parts = [plan.scene]
+        // The framing label already names the scene for landscapes ("风光 · 天空为主").
+        let framed = trim != unit ? (plan.framing?.label ?? "AI 裁切") : nil
+        var parts = framed.map { $0.hasPrefix(plan.scene) ? [] : [plan.scene] } ?? [plan.scene]
         if options.look == .auto { parts.append("AI 调色") }
         if recipe.sky != nil { parts.append("渐变灰镜") }
-        if trim != unit { parts.append(plan.framing?.label ?? "AI 裁切") }
+        if let framed { parts.append(framed) }
         if !review.isEmpty { parts.append(review) }
         return Developed(photo: out ?? bytes, original: bytes, number: 1, count: 1, fallback: out == nil,
                          blink: (plan.eyes ?? 1) < 0.3, note: parts.joined(separator: " · "), taste: taste)
