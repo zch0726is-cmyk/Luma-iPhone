@@ -95,13 +95,15 @@ struct Recipe {
             }
         }
         if final && grain, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
-            let v = CIVector(x: 0.012, y: 0.012, z: 0.012, w: 0)
+            // Film-like grain: one luminance channel centred on zero (lighter and darker, about ±1.5%),
+            // softened slightly so it clumps instead of reading as dust, then added.
+            let v = CIVector(x: 0.03, y: 0, z: 0, w: 0)
             let layer = noise.cropped(to: rect).applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": v, "inputGVector": v, "inputBVector": v,
                 "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0.036)
-            ])
-            output = layer.composited(over: output)
+                "inputBiasVector": CIVector(x: -0.015, y: -0.015, z: -0.015, w: 0)
+            ]).clampedToExtent().applyingGaussianBlur(sigma: 0.7).cropped(to: rect)
+            output = layer.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: output])
         }
         return output.cropped(to: rect)
     }

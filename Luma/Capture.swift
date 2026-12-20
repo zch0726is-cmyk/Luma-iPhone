@@ -12,7 +12,7 @@ struct Options {
     var level = true       // straighten small tilts
     var bestShot = true
     var look = Look.auto   // .auto = AI colour, .clear = no grading
-    var grain = true
+    var grain = false      // off by default: accuracy first
     var original = false
     var flash = false
 }

@@ -519,40 +519,46 @@ struct CameraScreen: View {
     }
 
     private var reviewScreen: some View {
-        NavigationStack {
-            ZStack {
-                Ink.paper.ignoresSafeArea()
-                if let data = camera.last, let image = UIImage(data: data) {
-                    VStack(spacing: 18) {
-                        Spacer(minLength: 0)
-                        let original = camera.lastOriginal.flatMap { UIImage(data: $0) }
-                        Image(uiImage: comparing ? (original ?? image) : image).resizable().scaledToFit()
-                            .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {},
-                                                onPressingChanged: { comparing = $0 })
-                            .sensoryFeedback(.selection, trigger: comparing)
-                        Text(comparing ? "原片 · 未经 AI 调色与裁切" : "按住照片　对比原片")
-                            .font(.word(12)).tracking(2).foregroundStyle(comparing ? Ink.text : Ink.dim)
-                        Text(camera.lastSelection).font(.readout(10)).foregroundStyle(Ink.dim)
-                            .multilineTextAlignment(.center).padding(.horizontal, 24)
-                        if camera.saveFailed {
-                            Text("照片仅暂存于本次拍摄，请先保存或分享").font(.word(12)).foregroundStyle(Ink.dim)
-                            HStack(spacing: 28) {
-                                systemSettings
-                                Button("重试保存") { camera.retrySave() }
-                            }.font(.word(13)).tracking(2)
-                        }
-                        ShareLink(item: Image(uiImage: image), preview: SharePreview("映光", image: Image(uiImage: image))) {
-                            Text("分享").font(.word(13)).tracking(4)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .buttonStyle(.plain)
-                }
+        VStack(spacing: 0) {
+            HStack {
+                Text(camera.saveFailed ? "未保存" : (camera.saved ? "已存入照片" : "保存中")).font(.word(13)).tracking(4)
+                    .foregroundStyle(camera.saveFailed ? Ink.mark : Ink.text)
+                Spacer()
+                Button("完成") { review = false }.font(.word(13)).tracking(3)
             }
-            .navigationTitle(camera.saved ? "已存入照片" : "上张照片").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { review = false } }
+            .padding(.horizontal, 26).frame(height: 56)
+            if let data = camera.last, let image = UIImage(data: data) {
+                let original = camera.lastOriginal.flatMap { UIImage(data: $0) }
+                Spacer(minLength: 0)
+                Image(uiImage: comparing ? (original ?? image) : image).resizable().scaledToFit()
+                    .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {},
+                                        onPressingChanged: { comparing = $0 })
+                    .sensoryFeedback(.selection, trigger: comparing)
+                    .accessibilityHint("按住对比原片")
+                VStack(spacing: 10) {
+                    Text(comparing ? "原片 · 未经 AI 调色与裁切" : "按住照片　对比原片")
+                        .font(.word(12)).tracking(2).foregroundStyle(comparing ? Ink.text : Ink.dim)
+                    Text(camera.lastSelection).font(.readout(10)).foregroundStyle(Ink.dim)
+                        .multilineTextAlignment(.center)
+                    if camera.saveFailed {
+                        Text("照片仅暂存于本次拍摄，请先保存或分享").font(.word(12)).foregroundStyle(Ink.dim)
+                        HStack(spacing: 28) {
+                            systemSettings
+                            Button("重试保存") { camera.retrySave() }
+                        }.font(.word(13)).tracking(2)
+                    }
+                    ShareLink(item: Image(uiImage: image), preview: SharePreview("映光", image: Image(uiImage: image))) {
+                        Text("分享").font(.word(13)).tracking(4).frame(minWidth: 60, minHeight: 40)
+                    }
+                }
+                .padding(.horizontal, 24).padding(.top, 18)
+                Spacer(minLength: 0)
+            }
         }
-        .tint(Ink.text)
+        .buttonStyle(.plain)
+        .foregroundStyle(Ink.text)
+        .presentationBackground(Ink.paper)
+        .presentationCornerRadius(14)
     }
 
     private func thumbnail(_ data: Data) -> UIImage? {
