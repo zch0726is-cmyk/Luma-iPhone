@@ -11,6 +11,8 @@ struct Recipe {
     let size: Int
     let baseCube: Data?
     let localCube: Data?
+    // Landscape "graduated ND": darken a bright sky above a confident sky line, in EV (negative).
+    let sky: (line: CGFloat, ev: Float)?
 
     static func context() -> CIContext {
         CIContext(options: [.cacheIntermediates: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
@@ -40,6 +42,13 @@ struct Recipe {
             lmCube(stats, style, amount, Int32(dimension), &floats)
             return floats.withUnsafeBytes { Data($0) }
         }
+        // A bright sky over a clear sky line gets what landscape photographers use a graduated
+        // neutral-density filter for: up to -0.45 EV above the line, feathered, ground untouched.
+        if choice != .clear, let m = plan.light, m.dark == 0, plan.faces.isEmpty, m.horizonConfidence > 0.55,
+           m.horizon > 0.08, m.horizon < 0.8, m.snow < 0.5 {
+            let bright = min(1, max(0, (m.nearWhite - 0.02) / 0.12))
+            sky = bright > 0.05 ? (CGFloat(m.horizon), -0.45 * bright) : nil
+        } else { sky = nil }
         baseCube = choice == .clear ? nil : table(0)
         localCube = choice != .clear && !selected.isEmpty && stats.fill > 0.012 ? table(1) : nil
     }
@@ -68,8 +77,22 @@ struct Recipe {
             .transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
-    func render(_ image: CIImage, final: Bool) -> CIImage {
+    func render(_ source: CIImage, final: Bool) -> CIImage {
+        var image = source
         let e = image.extent
+        if let sky {
+            let line = (1 - sky.line) * e.height + e.minY
+            if let mask = CIFilter(name: "CISmoothLinearGradient", parameters: [
+                "inputPoint0": CIVector(x: e.midX, y: line - e.height * 0.03),
+                "inputPoint1": CIVector(x: e.midX, y: line + e.height * 0.16),
+                "inputColor0": CIColor.black, "inputColor1": CIColor.white
+            ])?.outputImage?.cropped(to: e) {
+                let darker = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": sky.ev])
+                image = darker.applyingFilter("CIBlendWithMask", parameters: [
+                    kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask
+                ]).cropped(to: e)
+            }
+        }
         let rect = CGRect(x: crop.minX * e.width, y: (1 - crop.maxY) * e.height,
                           width: crop.width * e.width, height: crop.height * e.height).integral.intersection(e)
         let base = image.cropped(to: rect)
@@ -118,6 +141,7 @@ struct SequenceInfo {
     let allowCrop: Bool
     // Device roll at the press, radians, clockwise positive. nil when the phone faces up or down.
     let roll: Double?
+    let live: Bool
 }
 
 // Portrait background blur. Masks are white where the picture should blur.
@@ -237,6 +261,79 @@ final class Developer {
         let oriented: CGRect
         let angle: CGFloat
     }
+    // JPEG that keeps the capture's metadata (EXIF, GPS, and Apple's maker note, which holds the
+    // Live Photo content identifier that pairs the still with its movie). Orientation becomes up.
+    static func encode(_ image: CIImage, like source: Data, context: CIContext) -> Data? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: space) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        var props: [CFString: Any] = [:]
+        if let src = CGImageSourceCreateWithData(source as CFData, nil),
+           let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            for key in [kCGImagePropertyExifDictionary, kCGImagePropertyGPSDictionary,
+                        kCGImagePropertyMakerAppleDictionary, kCGImagePropertyIPTCDictionary] {
+                if let v = p[key] { props[key] = v }
+            }
+            if var tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff[kCGImagePropertyTIFFOrientation] = 1
+                props[kCGImagePropertyTIFFDictionary] = tiff
+            }
+        }
+        if var exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+            exif[kCGImagePropertyExifPixelXDimension] = cg.width
+            exif[kCGImagePropertyExifPixelYDimension] = cg.height
+            props[kCGImagePropertyExifDictionary] = exif
+        }
+        props[kCGImagePropertyOrientation] = 1
+        props[kCGImageDestinationLossyCompressionQuality] = 0.96
+        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+
+    // Second opinion on a crop from Apple's aesthetics model: the proposed framing stays unless a
+    // lighter crop or the full frame scores clearly higher.
+    private func reviewCrop(_ image: CIImage, trim: CGRect, base: Float?) -> (CGRect, String, Float?) {
+        guard trim != unit else { return (trim, "", base) }
+        let half = CGRect(x: trim.minX * 0.5, y: trim.minY * 0.5,
+                          width: trim.width + (1 - trim.width) * 0.5, height: trim.height + (1 - trim.height) * 0.5)
+        let options = [trim, half, unit]
+        let scores = options.map { Developer.taste(image, crop: $0, context: context) }
+        guard let shown = scores[0] else { return (trim, "", base) }
+        var pick = 0
+        for i in 1..<options.count {
+            if let s = scores[i], s > (scores[pick] ?? -9) + (pick == 0 ? 0.04 : 0) { pick = i }
+        }
+        let note = pick == 0 ? "" : (pick == 1 ? "审美复核：放宽裁切" : "审美复核：保留完整画面")
+        return (options[pick], note, scores[pick] ?? shown)
+    }
+
+    // Retouch a photo from the library: no viewfinder to agree with and no gravity reading, so the
+    // AI crop comes from the photo alone (and the aesthetics review), and nothing is levelled.
+    func edit(_ bytes: Data, options: Options) -> Developed {
+        guard let input = CIImage(data: bytes, options: [.applyOrientationProperty: true]) else {
+            return Developed(photo: bytes, original: bytes, number: 1, count: 1, fallback: true, blink: false, note: "")
+        }
+        let upright = input.transformed(by: CGAffineTransform(translationX: -input.extent.minX, y: -input.extent.minY))
+        let plan = (try? VisionGuide().read(upright, iso: 0, seconds: 0, bias: 0, still: true, mode: .photo)) ?? Plan()
+        var trim = unit, review = "", taste = plan.aesthetic
+        if options.ai {
+            (trim, review, taste) = reviewCrop(upright, trim: plan.aiCrop, base: plan.aesthetic)
+        }
+        let recipe = Recipe(choice: options.look, plan: plan, trim: trim, grain: options.grain, final: true)
+        let photo = recipe.render(upright, final: true)
+        let out = Developer.encode(photo, like: bytes, context: context)
+        // The framing label already names the scene for landscapes ("风光 · 天空为主").
+        let framed = trim != unit ? (plan.framing?.label ?? "AI 裁切") : nil
+        var parts = framed.map { $0.hasPrefix(plan.scene) ? [] : [plan.scene] } ?? [plan.scene]
+        if options.look == .auto { parts.append("AI 调色") }
+        if recipe.sky != nil { parts.append("渐变灰镜") }
+        if let framed { parts.append(framed) }
+        if !review.isEmpty { parts.append(review) }
+        return Developed(photo: out ?? bytes, original: bytes, number: 1, count: 1, fallback: out == nil,
+                         blink: (plan.eyes ?? 1) < 0.3, note: parts.joined(separator: " · "), taste: taste)
+    }
+
     private static func taste(_ image: CIImage, crop: CGRect, context: CIContext) -> Float? {
         let e = image.extent
         let rect = CGRect(x: crop.minX * e.width, y: (1 - crop.maxY) * e.height,
@@ -339,25 +436,8 @@ final class Developer {
                 trim = now
             }
         }
-        // Second opinion on the crop from Apple's aesthetics model: the framing shown in the
-        // viewfinder stays unless a lighter crop or the full frame scores clearly higher.
-        var taste = chosen.plan?.aesthetic
-        var review = ""
-        if trim != unit {
-            let half = CGRect(x: trim.minX * 0.5, y: trim.minY * 0.5,
-                              width: trim.width + (1 - trim.width) * 0.5, height: trim.height + (1 - trim.height) * 0.5)
-            let options = [trim, half, unit]
-            let scores = options.map { Developer.taste(chosen.image, crop: $0, context: context) }
-            if let shown = scores[0] {
-                var pick = 0
-                for i in 1..<options.count {
-                    if let s = scores[i], s > (scores[pick] ?? -9) + (pick == 0 ? 0.04 : 0) { pick = i }
-                }
-                if pick != 0 { review = pick == 1 ? "审美复核：放宽裁切" : "审美复核：保留完整画面" }
-                trim = options[pick]
-                taste = scores[pick] ?? shown
-            }
-        }
+        let (crop, review, taste) = reviewCrop(chosen.image, trim: trim, base: chosen.plan?.aesthetic)
+        trim = crop
         var plan = chosen.plan ?? Plan()
         if chosen.plan == nil { plan.look = info.preview.look }
         var image = chosen.image
@@ -373,9 +453,7 @@ final class Developer {
         let recipe = Recipe(choice: info.options.look, plan: plan, trim: trim,
                             grain: info.options.grain && info.options.mode == .photo, final: true)
         let photo = recipe.render(image, final: true)
-        let result = context.jpegRepresentation(of: photo, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [
-            CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.96
-        ])
+        let result = Developer.encode(photo, like: chosen.bytes, context: context)
         return Developed(photo: result ?? chosen.bytes, original: chosen.bytes, number: chosen.number,
                          count: frames.count, fallback: result == nil, blink: (chosen.plan?.eyes ?? 1) < 0.3,
                          note: review.isEmpty ? note : (note.isEmpty ? review : note + " · " + review), taste: taste)

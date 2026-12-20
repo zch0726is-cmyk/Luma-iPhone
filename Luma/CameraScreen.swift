@@ -4,6 +4,7 @@ import AVKit
 import Photos
 import ImageIO
 import TipKit
+import PhotosUI
 
 @main
 struct LumaApp: App {
@@ -53,6 +54,7 @@ struct CameraScreen: View {
     @State private var shots = 0
     @State private var comparing = false
     @State private var apertureOpen = false
+    @State private var picked: PhotosPickerItem?
     private let modeTip = ModeTip()
     private let compareTip = CompareTip()
     private var plan: Plan { camera.meter.plan }
@@ -86,6 +88,14 @@ struct CameraScreen: View {
             if d.string(forKey: "LumaSheet") == "settings" { settings = true }
             if d.bool(forKey: "LumaGrid") { grid = true }
             if d.bool(forKey: "LumaAperture") { apertureOpen = true }
+            if d.bool(forKey: "LumaLive") { camera.options.live = true }
+            if d.bool(forKey: "LumaImport") {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3))
+                    camera.demoImport()
+                    review = true
+                }
+            }
             if d.bool(forKey: "LumaShoot") {
                 Task { @MainActor in
                     try? await Task.sleep(for: .seconds(3))
@@ -102,6 +112,19 @@ struct CameraScreen: View {
             camera.activate(newValue == .active)
         }
         .onChange(of: plan.scene) { _, _ in pose = 0 }
+        .onChange(of: picked) { _, item in
+            guard let item else { return }
+            Task { @MainActor in
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    camera.importPhoto(data)
+                    settings = false
+                    review = true
+                } else {
+                    camera.notice = "无法读取这张照片"
+                }
+                picked = nil
+            }
+        }
         .onChange(of: camera.options.mode) { _, _ in apertureOpen = false; modeTip.invalidate(reason: .actionPerformed) }
         .sensoryFeedback(.selection, trigger: camera.options.mode)
         .sensoryFeedback(.impact(weight: .light), trigger: settled)
@@ -141,6 +164,13 @@ struct CameraScreen: View {
                 .buttonStyle(.glass).buttonBorderShape(.circle)
                 .disabled(!camera.meter.flash)
                 .accessibilityLabel(camera.options.flash ? "闪光灯自动" : "闪光灯关闭")
+                Button { camera.options.live.toggle() } label: {
+                    Image(systemName: camera.options.live && !portrait ? "livephoto" : "livephoto.slash")
+                        .foregroundStyle(camera.options.live && !portrait ? .yellow : .primary)
+                }
+                .buttonStyle(.glass).buttonBorderShape(.circle)
+                .disabled(portrait)
+                .accessibilityLabel(camera.options.live ? "实况照片开" : "实况照片关")
                 Spacer(minLength: 0)
                 Button {
                     switch camera.meter.director {
@@ -150,7 +180,7 @@ struct CameraScreen: View {
                     }
                 } label: {
                     Label(aiTitle, systemImage: camera.meter.director == .user ? "hand.raised" : "sparkles")
-                        .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                        .font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
                         .foregroundStyle(camera.meter.director == .ai ? .yellow : .primary)
                 }
                 .buttonStyle(.glass)
@@ -357,6 +387,14 @@ struct CameraScreen: View {
 
     private var controls: some View {
         HStack {
+            if camera.last == nil && camera.developing == 0 {
+                PhotosPicker(selection: $picked, matching: .images) {
+                    Image(systemName: "photo.badge.plus").font(.title3)
+                        .frame(width: 52, height: 52)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.08)))
+                }
+                .accessibilityLabel("从相册导入照片修图")
+            } else {
             Button { review = true } label: {
                 ZStack {
                     if let data = camera.last, let thumb = thumbnail(data) {
@@ -375,6 +413,7 @@ struct CameraScreen: View {
             .buttonStyle(.plain)
             .disabled(camera.last == nil)
             .accessibilityLabel(camera.developing > 0 ? "正在处理照片" : "查看上张照片")
+            }
             Spacer()
             Button(action: shutter) {
                 ZStack {
@@ -442,6 +481,14 @@ struct CameraScreen: View {
                     Text("当前画面")
                 }
                 Section {
+                    PhotosPicker(selection: $picked, matching: .images) {
+                        Label("从相册导入修图", systemImage: "photo.badge.plus")
+                    }
+                    Toggle("实况照片", isOn: $camera.options.live)
+                } footer: {
+                    Text("导入的照片会用同样的 AI 识别、调色和构图处理，确认后另存为新照片，原图不变。实况照片保存拍摄前后约 1.5 秒的视频；开启后不做连拍优选、AI 裁切和校平，保证照片与视频画面一致。")
+                }
+                Section {
                     systemSettings
                 } footer: {
                     Text("左右滑动取景器切换拍照与人像，轻点对焦，双指缩放。取景框外的暗区是 AI 预计裁掉的部分。识别、构图和调色都在本机完成；站位建议只参考画面，请先确认周围安全。")
@@ -461,7 +508,9 @@ struct CameraScreen: View {
     }
 
     private var reviewTitle: String {
-        camera.saveFailed ? "未保存" : (camera.saved ? "已存入照片" : (camera.developing > 0 ? "处理中" : "保存中"))
+        if camera.developing > 0 { return "处理中" }
+        if camera.pendingImport { return "修图结果" }
+        return camera.saveFailed ? "未保存" : (camera.saved ? "已存入照片" : "保存中")
     }
 
     private var reviewScreen: some View {
@@ -480,6 +529,11 @@ struct CameraScreen: View {
                         .sensoryFeedback(.selection, trigger: comparing)
                         .accessibilityHint("按住对比原片")
                         .padding(.horizontal)
+                    if camera.lastLive && !comparing {
+                        Label("实况", systemImage: "livephoto").font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .glassEffect(.regular, in: .capsule)
+                    }
                     Label(comparing ? "原片 · 未经 AI 调色与裁切" : camera.lastSelection,
                           systemImage: comparing ? "photo" : "sparkles")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -497,9 +551,19 @@ struct CameraScreen: View {
             .navigationTitle(reviewTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("完成") { review = false } }
+                ToolbarItem(placement: .topBarLeading) {
+                    PhotosPicker(selection: $picked, matching: .images) { Image(systemName: "photo.badge.plus") }
+                        .accessibilityLabel("导入照片修图")
+                }
                 if let data = camera.last, let image = UIImage(data: data) {
                     ToolbarItem(placement: .bottomBar) {
                         ShareLink(item: Image(uiImage: image), preview: SharePreview("映光", image: Image(uiImage: image)))
+                    }
+                    if camera.pendingImport {
+                        ToolbarSpacer(.flexible, placement: .bottomBar)
+                        ToolbarItem(placement: .bottomBar) {
+                            Button("存储为新照片") { camera.saveImport() }.buttonStyle(.glassProminent)
+                        }
                     }
                 }
             }
