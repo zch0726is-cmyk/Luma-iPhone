@@ -45,10 +45,14 @@ jobs:
             xcrun simctl terminate "$dev" com.example.LumaFrame || true
             sleep 2
           }
-          shoot 1-photo -LumaMode photo
-          shoot 2-portrait -LumaMode portrait
-          shoot 3-grid -LumaMode photo -LumaGrid YES
-          shoot 4-settings -LumaMode photo -LumaSheet settings
+          xcrun simctl privacy "$dev" grant photos-add com.example.LumaFrame || true
+          shoot 0-intro -LumaMode photo
+          shoot 1-photo -LumaMode photo -introSeen YES
+          shoot 2-portrait -LumaMode portrait -introSeen YES
+          shoot 3-grid -LumaMode photo -LumaGrid YES -introSeen YES
+          shoot 4-settings -LumaMode photo -LumaSheet settings -introSeen YES
+          shoot 5-review -LumaMode photo -LumaShoot YES -introSeen YES
+          shoot 6-original -LumaMode photo -LumaShoot YES -LumaCompare YES -introSeen YES
           xcrun simctl list devices | grep "$dev" > shots/device.txt
       - name: Save screenshots on a private branch
         run: |

@@ -47,6 +47,8 @@ struct CameraScreen: View {
     @State private var replace = false
     @State private var zoomBase: CGFloat?
     @State private var shots = 0
+    @State private var comparing = false
+    @AppStorage("introSeen") private var introSeen = false
     private var plan: Plan { camera.meter.plan }
     private var portrait: Bool { camera.options.mode == .portrait }
     private var enabled: Bool { camera.ready && !camera.busy && !settings && !review && !replace && phase == .active }
@@ -81,6 +83,15 @@ struct CameraScreen: View {
             if d.string(forKey: "LumaMode") == "portrait" { camera.options.mode = .portrait }
             if d.string(forKey: "LumaSheet") == "settings" { settings = true }
             if d.bool(forKey: "LumaGrid") { grid = true }
+            if d.bool(forKey: "LumaShoot") {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3))
+                    camera.shoot(); shots += 1
+                    try? await Task.sleep(for: .seconds(5))
+                    comparing = d.bool(forKey: "LumaCompare")
+                    review = true
+                }
+            }
             #endif
         }
         .onChange(of: phase) { _, newValue in
@@ -213,10 +224,36 @@ struct CameraScreen: View {
                         .background(Color.black.opacity(0.62))
                         .transition(.opacity)
                 }
+                if !introSeen && camera.ready && count == 0 {
+                    intro.transition(.opacity)
+                }
                 if flash { Color.black.opacity(0.7).allowsHitTesting(false) }
             }
             .animation(.easeInOut(duration: 0.25), value: camera.notice)
+            .animation(.easeInOut(duration: 0.35), value: introSeen)
         }
+    }
+
+    // First launch only: the four gestures, set like a colophon. One tap and it is gone.
+    private var intro: some View {
+        Button { introSeen = true } label: {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("映光").font(.figure(22)).tracking(6)
+                VStack(alignment: .leading, spacing: 9) {
+                    Text("左右滑动　切换拍照与人像")
+                    Text("双指缩放　由你掌控焦距")
+                    Text("轻点「手动」　交还 AI 构图")
+                    Text("查看照片时按住　对比原片")
+                }
+                .font(.word(13)).tracking(1.5)
+                Text("轻点开始").font(.word(11)).tracking(4).foregroundStyle(Ink.dim).padding(.top, 6)
+            }
+            .padding(28)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .background(LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // A camera's readout window: scene on the left, exposure on the right.
@@ -333,15 +370,20 @@ struct CameraScreen: View {
     private var controls: some View {
         HStack {
             Button { review = true } label: {
-                Group {
+                ZStack {
                     if let data = camera.last, let thumb = thumbnail(data) {
                         Image(uiImage: thumb).resizable().scaledToFill()
+                            .frame(width: 42, height: 42).clipped()
                             .overlay(Rectangle().stroke(Ink.faint, lineWidth: 0.6))
-                    } else {
-                        Color.clear
+                            .opacity(camera.developing > 0 ? 0.45 : 1)
+                    }
+                    if camera.developing > 0 {
+                        // Developing: a hairline that fills like a slow fuse.
+                        Developing().frame(width: 42, height: 42)
                     }
                 }
-                .frame(width: 42, height: 42).clipped()
+                .frame(width: 42, height: 42)
+                .animation(.easeInOut(duration: 0.3), value: camera.last)
             }
             .disabled(camera.last == nil)
             .accessibilityLabel("查看上张照片")
@@ -483,10 +525,16 @@ struct CameraScreen: View {
                 if let data = camera.last, let image = UIImage(data: data) {
                     VStack(spacing: 18) {
                         Spacer(minLength: 0)
-                        Image(uiImage: image).resizable().scaledToFit()
+                        let original = camera.lastOriginal.flatMap { UIImage(data: $0) }
+                        Image(uiImage: comparing ? (original ?? image) : image).resizable().scaledToFit()
+                            .onLongPressGesture(minimumDuration: 0.12, maximumDistance: 40, perform: {},
+                                                onPressingChanged: { comparing = $0 })
+                            .sensoryFeedback(.selection, trigger: comparing)
+                        Text(comparing ? "原片 · 未经 AI 调色与裁切" : "按住照片　对比原片")
+                            .font(.word(12)).tracking(2).foregroundStyle(comparing ? Ink.text : Ink.dim)
                         Text(camera.lastSelection).font(.readout(10)).foregroundStyle(Ink.dim)
                             .multilineTextAlignment(.center).padding(.horizontal, 24)
-                        if !camera.saved && !camera.busy {
+                        if camera.saveFailed {
                             Text("照片仅暂存于本次拍摄，请先保存或分享").font(.word(12)).foregroundStyle(Ink.dim)
                             HStack(spacing: 28) {
                                 systemSettings
@@ -519,7 +567,7 @@ struct CameraScreen: View {
     private func shutter() {
         if count > 0 { cancelTimer(); return }
         guard enabled else { return }
-        if camera.last != nil && !camera.saved { replace = true; return }
+        if camera.saveFailed { replace = true; return }
         startTimer()
     }
     private func cancelTimer() { timerTask?.cancel(); count = 0 }
@@ -537,6 +585,18 @@ struct CameraScreen: View {
             try? await Task.sleep(for: .milliseconds(110))
             flash = false
         }
+    }
+}
+
+struct Developing: View {
+    @State private var phase: CGFloat = 0
+    var body: some View {
+        GeometryReader { g in
+            Rectangle().fill(Ink.text).frame(width: g.size.width * phase, height: 0.8)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+        .onAppear { withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) { phase = 1 } }
+        .accessibilityLabel("正在处理照片")
     }
 }
 

@@ -47,6 +47,9 @@ final class Capture: NSObject, ObservableObject {
     @Published private(set) var fullscreen = false
     @Published private(set) var last: Data?
     @Published private(set) var saved = false
+    @Published private(set) var saveFailed = false
+    @Published private(set) var developing = 0     // photos still being processed in the background
+    @Published private(set) var lastOriginal: Data?
     @Published var problem: String?
     @Published var notice: String?
     @Published var options = Options() {
@@ -468,9 +471,15 @@ extension Capture: AVCaptureSessionControlsDelegate {
     }
 }
 extension Capture: AVCapturePhotoCaptureDelegate {
+    // `busy` covers only the sensor: once the frames are in, the next shot can start while earlier
+    // ones are processed in order on the processor queue (at most three waiting, to bound memory).
     func shoot() {
-        guard ready && !busy else { return }
+        guard ready && !busy && developing < 3 else { return }
         busy = true
+        #if targetEnvironment(simulator)
+        demoShoot()
+        return
+        #endif
         queue.async {
             guard self.session.isRunning, let d = self.input?.device else { self.failed(); return }
             let opts = self.settings
@@ -568,30 +577,39 @@ extension Capture: AVCapturePhotoCaptureDelegate {
             self.pending = nil
             let frames = shot.ids.compactMap { shot.frames[$0] }
             guard !frames.isEmpty else { self.failed(); return }
-            self.processor.async {
-                let chosen = autoreleasepool { self.developer.develop(frames, info: shot.info) }
-                DispatchQueue.main.async {
-                    self.last = chosen.photo
-                    let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
-                    var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
-                    if !chosen.note.isEmpty { label += " · " + chosen.note }
-                    if chosen.blink { label += " · 可能有人闭眼" }
-                    self.lastSelection = label
-                    self.saved = false
-                    let backup = shot.info.options.original && !chosen.fallback ? chosen.original : nil
-                    self.save(chosen.photo, original: backup, fallback: chosen.fallback)
-                }
+            self.finish(frames, info: shot.info)
+        }
+    }
+
+    private func finish(_ frames: [Data], info: SequenceInfo) {
+        DispatchQueue.main.async { self.busy = false; self.developing += 1 }
+        processor.async {
+            let chosen = autoreleasepool { self.developer.develop(frames, info: info) }
+            DispatchQueue.main.async {
+                self.developing = max(0, self.developing - 1)
+                self.last = chosen.photo
+                self.lastOriginal = chosen.original
+                let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
+                var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
+                if !chosen.note.isEmpty { label += " · " + chosen.note }
+                if chosen.blink { label += " · 可能有人闭眼" }
+                self.lastSelection = label
+                self.saved = false
+                self.saveFailed = false
+                let backup = info.options.original && !chosen.fallback ? chosen.original : nil
+                self.save(chosen.photo, original: backup, fallback: chosen.fallback)
             }
         }
     }
+
     func retrySave() {
-        if let last, !busy && !saved { busy = true; save(last, original: nil, fallback: false) }
+        if let last, !saved { save(last, original: nil, fallback: false) }
     }
     private func save(_ result: Data, original: Data?, fallback: Bool) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.busy = false
+                    self.saveFailed = true
                     self.notice = "未获相册权限，请点左下角导出照片"
                 }
                 return
@@ -603,8 +621,8 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 }
             }, completionHandler: { ok, _ in
                 DispatchQueue.main.async {
-                    self.busy = false
                     self.saved = ok
+                    self.saveFailed = !ok
                     if !ok { self.notice = "保存失败，请点左下角导出照片" }
                     else if fallback { self.notice = "调色失败，已保存原片" }
                     else { self.notice = original == nil ? "已存入照片" : "成片和原片已存入照片" }
@@ -669,6 +687,20 @@ extension Capture {
         guard let image = c.makeImage() else { return CIImage.empty() }
         return CIImage(cgImage: image)
     }()
+
+    // Shutter in the Simulator: the drawn scene goes through the real development and save path.
+    func demoShoot() {
+        queue.async {
+            let opts = self.settings
+            let info = SequenceInfo(preview: self.plan, options: opts, mirror: false, iso: 50, seconds: 1.0 / 250,
+                                    allowCrop: opts.ai, roll: 0.03)
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let jpeg = self.preview.jpegRepresentation(of: Capture.demoScene, colorSpace: space, options: [:]) else {
+                self.failed(); return
+            }
+            self.queue.asyncAfter(deadline: .now() + 0.25) { self.finish([jpeg], info: info) }
+        }
+    }
 
     func startDemo() {
         DispatchQueue.main.async { self.problem = nil; self.ready = true }
