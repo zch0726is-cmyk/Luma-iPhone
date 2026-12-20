@@ -3,13 +3,13 @@ import CoreGraphics
 
 let portrait = Subject(box: CGRect(x: 0.50, y: 0.33, width: 0.22, height: 0.18), face: true, feet: true, armsDown: true)
 let p = Plan.make(Reading(people: 1, subject: portrait))
-precondition(p.look == .amber && p.ev > 0)
+precondition(p.look == .clear && p.ev > 0) // AI colour for every scene, no filters
 precondition(p.poses.first?.contains("腰侧") == true)
 let full = CGRect(x: 0, y: 0, width: 1, height: 1)
 precondition(Plan.make(Reading(people: 2, subject: portrait)).crop == full)
-precondition(Plan.make(Reading(light: 0.1)).look == .neon)
+precondition(Plan.make(Reading(light: 0.1)).look == .clear && Plan.make(Reading(light: 0.1)).scene == "夜景")
 precondition(Plan.make(Reading(highlights: 0.4)).ev < 0)
-precondition(Plan.make(Reading(labels: "lake seaside")).look == .tide)
+precondition(Plan.make(Reading(labels: "lake seaside")).look == .clear && Plan.make(Reading(labels: "lake seaside")).scene == "风光")
 precondition(Plan.make(Reading(labels: "food")).look == .amber)
 precondition(Plan.make(Reading(highlights: 0.12, labels: "city")).look == .clear)
 var stabilizer = Stabilizer()
