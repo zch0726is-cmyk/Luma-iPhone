@@ -5,6 +5,16 @@ import CoreImage
 import UIKit
 import Photos
 
+enum EditStyle: String, CaseIterable {
+    case auto = "自动", landscape = "风光", portrait = "人像"
+}
+
+final class MotionFile {
+    let url: URL
+    init(_ url: URL) { self.url = url }
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
 struct Options {
     var mode = Mode.photo
     var aperture: Float = 2.8
@@ -31,6 +41,8 @@ struct Meter {
     var front = false
     var flash = false
     var depth = false
+    var liveSupported = false
+    var liveActive = false
     var director = ZoomOwner.ai
     var roll: Double?
 }
@@ -51,7 +63,12 @@ final class Capture: NSObject, ObservableObject {
     @Published private(set) var saveFailed = false
     @Published private(set) var developing = 0     // photos still being processed in the background
     @Published private(set) var lastOriginal: Data?
-    @Published private(set) var lastLive = false
+    @Published private(set) var lastMovie: MotionFile?
+    @Published private(set) var importBusy = false
+    @Published private(set) var editStyle = EditStyle.auto
+    @Published private(set) var trimImport = true
+    @Published private(set) var importFailed = false
+    private var reviewID = UUID()
     @Published private(set) var pendingImport = false   // an edited import waiting for 存储
     @Published var problem: String?
     @Published var notice: String?
@@ -99,7 +116,7 @@ final class Capture: NSObject, ObservableObject {
         var frames = [Int64: Data]()
         var tries = 0
         var stopped = false
-        var movie: URL?
+        var movie: MotionFile?
         // Later frames only count while the scene can still be the same moment.
         var window: Double { 0.5 + 0.45 * Double(limit - 1) }
     }
@@ -234,7 +251,7 @@ final class Capture: NSObject, ObservableObject {
             if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
             if c.isVideoMirroringSupported {
                 c.automaticallyAdjustsVideoMirroring = false
-                c.isVideoMirrored = front && output === video
+                c.isVideoMirrored = front && (output === video || photo.isLivePhotoCaptureEnabled)
             }
         }
         if session.supportsControls {
@@ -260,13 +277,18 @@ final class Capture: NSObject, ObservableObject {
     // the session briefly, so it only happens on a mode switch or a lens flip.
     // Live Photo capture keeps a short movie buffer running, so it is only enabled while asked for.
     private func configureDepth() {
-        let want = settings.mode == .portrait
-        let live = settings.live && !want
+        // Live takes precedence over hardware depth. Vision can segment the key photo.
+        let live = settings.live && photo.isLivePhotoCaptureSupported
+        let want = settings.mode == .portrait && !live
         if photo.isLivePhotoCaptureSupported && !live { photo.isLivePhotoCaptureEnabled = false }
         if photo.isDepthDataDeliverySupported { photo.isDepthDataDeliveryEnabled = want }
         let matte = want && photo.isDepthDataDeliveryEnabled && photo.isPortraitEffectsMatteDeliverySupported
         if photo.isPortraitEffectsMatteDeliverySupported { photo.isPortraitEffectsMatteDeliveryEnabled = matte }
         if photo.isLivePhotoCaptureSupported && live { photo.isLivePhotoCaptureEnabled = true }
+        if let c = photo.connection(with: .video), c.isVideoMirroringSupported {
+            c.automaticallyAdjustsVideoMirroring = false
+            c.isVideoMirrored = input?.device.position == .front && photo.isLivePhotoCaptureEnabled
+        }
     }
     private func applyMode() {
         guard input != nil else { return }
@@ -407,6 +429,7 @@ final class Capture: NSObject, ObservableObject {
         let value = Meter(plan: plan, zoom: d.videoZoomFactor * m, minZoom: d.minAvailableVideoZoomFactor * m,
                           lenses: stops, iso: Int(max(0,d.iso)), speed: speed, bias: d.exposureTargetBias,
                           front: d.position == .front, flash: d.hasFlash, depth: photo.isDepthDataDeliveryEnabled,
+                          liveSupported: photo.isLivePhotoCaptureSupported, liveActive: photo.isLivePhotoCaptureEnabled,
                           director: director, roll: roll())
         DispatchQueue.main.async { self.meter = value }
     }
@@ -483,7 +506,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
     // `busy` covers only the sensor: once the frames are in, the next shot can start while earlier
     // ones are processed in order on the processor queue (at most three waiting, to bound memory).
     func shoot() {
-        guard ready && !busy && developing < 3 else { return }
+        guard ready && !busy && !importBusy && developing < 3 else { return }
         busy = true
         #if targetEnvironment(simulator)
         demoShoot()
@@ -502,8 +525,8 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 && !ProcessInfo.processInfo.isLowPowerModeEnabled
             // A Live Photo keeps its movie as captured, so the still keeps the same frame: no crop,
             // no levelling, and a single capture.
-            let live = opts.live && opts.mode == .photo && self.photo.isLivePhotoCaptureEnabled
-            let info = SequenceInfo(preview: p, options: opts, mirror: d.position == .front, iso: d.iso,
+            let live = opts.live && self.photo.isLivePhotoCaptureEnabled && !self.photo.isLivePhotoCaptureSuspended
+            let info = SequenceInfo(preview: p, options: opts, mirror: d.position == .front && self.photo.connection(with: .video)?.isVideoMirrored != true, iso: d.iso,
                                     seconds: seconds, allowCrop: !live && opts.ai && fresh && !p.moving && now > self.manualUntil,
                                     roll: live ? nil : self.roll(), live: live)
             // Groups blink more: with three or more people take a third frame.
@@ -574,8 +597,9 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                      error: Error?) {
         let id = resolvedSettings.uniqueID
         queue.async {
+            let file = MotionFile(outputFileURL)
             guard error == nil, self.pending?.outstanding.contains(id) == true else { return }
-            self.pending?.movie = outputFileURL
+            self.pending?.movie = file
         }
     }
 
@@ -607,7 +631,7 @@ extension Capture: AVCapturePhotoCaptureDelegate {
         }
     }
 
-    private func finish(_ frames: [Data], info: SequenceInfo, movie: URL? = nil) {
+    private func finish(_ frames: [Data], info: SequenceInfo, movie: MotionFile? = nil) {
         DispatchQueue.main.async { self.busy = false; self.developing += 1 }
         processor.async {
             let chosen = autoreleasepool { self.developer.develop(frames, info: info) }
@@ -615,34 +639,50 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 self.developing = max(0, self.developing - 1)
                 self.last = chosen.photo
                 self.lastOriginal = chosen.original
-                self.lastLive = movie != nil
+                self.lastMovie = movie
+                self.reviewID = UUID()
+                self.importFailed = false
                 self.pendingImport = false
                 let name: String = chosen.count == 3 ? "三张优选" : "两张优选"
                 var label: String = chosen.count > 1 ? name + " · 第\(chosen.number)张" : "单张拍摄"
                 if !chosen.note.isEmpty { label += " · " + chosen.note }
+                if info.options.live && movie == nil { label += " · 实况不可用，已拍静态照片" }
                 if chosen.blink { label += " · 可能有人闭眼" }
                 if let t = chosen.taste { label += " · 审美 \(Int(((t + 1) * 50).rounded()))" }
                 self.lastSelection = label
                 self.saved = false
                 self.saveFailed = false
                 let backup = info.options.original && !chosen.fallback ? chosen.original : nil
-                self.save(chosen.photo, original: backup, fallback: chosen.fallback, movie: movie)
+                self.save(chosen.photo, original: backup, fallback: chosen.fallback, movie: movie, id: self.reviewID, raw: chosen.original)
             }
         }
     }
 
     // A photo from the library: the same analysis, AI colour, crop and aesthetics review, then shown
     // for comparison. Nothing is written until 存储, and then as a new photo beside the original.
-    func importPhoto(_ data: Data) {
-        let opts = options
+    func importPhoto(_ data: Data, style: EditStyle = .auto, crop: Bool = true) {
+        guard !importBusy else { return }
+        importBusy = true
+        importFailed = false
+        pendingImport = false
+        editStyle = style
+        trimImport = crop
+        var config = Options()
+        config.ai = crop
+        config.mode = style == .portrait ? .portrait : .photo
+        config.aperture = max(3.5, options.aperture)
+        let opts = config
         developing += 1
         processor.async {
-            let chosen = autoreleasepool { self.developer.edit(data, options: opts) }
+            let chosen = autoreleasepool { self.developer.edit(data, options: opts, style: style) }
             DispatchQueue.main.async {
                 self.developing = max(0, self.developing - 1)
                 self.last = chosen.photo
                 self.lastOriginal = data
-                self.lastLive = false
+                self.lastMovie = nil
+                self.reviewID = UUID()
+                self.importBusy = false
+                self.importFailed = chosen.fallback
                 var label = chosen.fallback ? "无法处理这张照片" : "导入修图"
                 if !chosen.note.isEmpty { label += " · " + chosen.note }
                 if let t = chosen.taste { label += " · 审美 \(Int(((t + 1) * 50).rounded()))" }
@@ -655,18 +695,22 @@ extension Capture: AVCapturePhotoCaptureDelegate {
     }
 
     func saveImport() {
-        guard let last, pendingImport else { return }
+        guard let last, pendingImport, !importBusy else { return }
         pendingImport = false
-        save(last, original: nil, fallback: false, movie: nil)
+        save(last, original: nil, fallback: false, movie: nil, id: reviewID)
     }
 
     func retrySave() {
-        if let last, !saved { save(last, original: nil, fallback: false, movie: nil) }
+        if let last, saveFailed {
+            saveFailed = false
+            save(last, original: nil, fallback: false, movie: lastMovie, id: reviewID, raw: lastOriginal)
+        }
     }
-    private func save(_ result: Data, original: Data?, fallback: Bool, movie: URL?) {
+    private func save(_ result: Data, original: Data?, fallback: Bool, movie: MotionFile?, id: UUID, raw: Data? = nil, stillOnly: Bool = false) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
+                    guard self.reviewID == id else { return }
                     self.saveFailed = true
                     self.notice = "未获相册权限，请点左下角导出照片"
                 }
@@ -678,22 +722,33 @@ extension Capture: AVCapturePhotoCaptureDelegate {
                 let main = PHAssetCreationRequest.forAsset()
                 main.addResource(with: .photo, data: result, options: nil)
                 if let movie {
-                    let move = PHAssetResourceCreationOptions()
-                    move.shouldMoveFile = true
-                    main.addResource(with: .pairedVideo, fileURL: movie, options: move)
+                    main.addResource(with: .pairedVideo, fileURL: movie.url, options: nil)
                 }
                 if let original { PHAssetCreationRequest.forAsset().addResource(with: .photo, data: original, options: nil) }
             }, completionHandler: { ok, _ in
-                if !ok, movie != nil {
-                    // Pairing refused: keep the photo at least.
-                    self.save(result, original: original, fallback: fallback, movie: nil)
-                    DispatchQueue.main.async { self.lastLive = false }
+                if !ok, let movie {
+                    // A re-encoded HEIC can lose pairing metadata. Retry the untouched native pair.
+                    if let raw, raw != result {
+                        self.save(raw, original: nil, fallback: true, movie: movie, id: id)
+                    } else {
+                        self.save(result, original: original, fallback: fallback, movie: nil, id: id, stillOnly: true)
+                    }
                     return
                 }
                 DispatchQueue.main.async {
+                    guard self.reviewID == id else { return }
+                    if ok && stillOnly {
+                        self.lastMovie = nil
+                        self.lastSelection += " · 配对失败，仅保存静态照片"
+                    }
+                    if ok && fallback {
+                        self.last = result
+                        self.lastSelection = stillOnly ? "原片 · 仅静态照片" : "已回退到原片"
+                    }
                     self.saved = ok
                     self.saveFailed = !ok
                     if !ok { self.notice = "保存失败，请点左下角导出照片" }
+                    else if stillOnly { self.notice = "实况配对失败，已保存静态照片" }
                     else if fallback { self.notice = "调色失败，已保存原片" }
                     else { self.notice = original == nil ? "已存入照片" : "成片和原片已存入照片" }
                 }

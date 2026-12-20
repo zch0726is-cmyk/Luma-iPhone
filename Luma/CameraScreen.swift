@@ -55,11 +55,15 @@ struct CameraScreen: View {
     @State private var comparing = false
     @State private var apertureOpen = false
     @State private var picked: PhotosPickerItem?
+    @State private var player: AVPlayer?
+    @State private var openImport = false
+    @State private var loadingPhoto = false
+    private var editing: Bool { loadingPhoto || camera.importBusy }
     private let modeTip = ModeTip()
     private let compareTip = CompareTip()
     private var plan: Plan { camera.meter.plan }
     private var portrait: Bool { camera.options.mode == .portrait }
-    private var enabled: Bool { camera.ready && !camera.busy && !settings && !review && !replace && phase == .active }
+    private var enabled: Bool { camera.ready && !camera.busy && !editing && !settings && !review && !replace && phase == .active }
     private var settled: Bool { camera.options.ai && camera.meter.director == .ai && plan.framing != nil && !plan.moving }
 
     var body: some View {
@@ -113,16 +117,21 @@ struct CameraScreen: View {
         }
         .onChange(of: plan.scene) { _, _ in pose = 0 }
         .onChange(of: picked) { _, item in
-            guard let item else { return }
+            guard let item, !editing else { return }
+            player?.pause()
+            player = nil
+            comparing = false
+            loadingPhoto = true
+            if settings { openImport = true; settings = false } else { review = true }
             Task { @MainActor in
+                defer { loadingPhoto = false; picked = nil }
                 if let data = try? await item.loadTransferable(type: Data.self) {
                     camera.importPhoto(data)
-                    settings = false
-                    review = true
                 } else {
+                    openImport = false
+                    review = false
                     camera.notice = "无法读取这张照片"
                 }
-                picked = nil
             }
         }
         .onChange(of: camera.options.mode) { _, _ in apertureOpen = false; modeTip.invalidate(reason: .actionPerformed) }
@@ -135,8 +144,14 @@ struct CameraScreen: View {
                 if !Task.isCancelled { camera.notice = nil }
             }
         }
-        .sheet(isPresented: $settings) { preferences.presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $review) { reviewScreen }
+        .sheet(isPresented: $settings, onDismiss: {
+            if openImport { openImport = false; review = true }
+        }) { preferences.presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $review, onDismiss: {
+            player?.pause()
+            player = nil
+            comparing = false
+        }) { reviewScreen.interactiveDismissDisabled(editing) }
         .confirmationDialog("上张照片未保存，继续拍摄会替换它", isPresented: $replace, titleVisibility: .visible) {
             Button("查看上张照片") { review = true }
             Button("继续拍摄", role: .destructive) { startTimer() }
@@ -165,12 +180,12 @@ struct CameraScreen: View {
                 .disabled(!camera.meter.flash)
                 .accessibilityLabel(camera.options.flash ? "闪光灯自动" : "闪光灯关闭")
                 Button { camera.options.live.toggle() } label: {
-                    Image(systemName: camera.options.live && !portrait ? "livephoto" : "livephoto.slash")
-                        .foregroundStyle(camera.options.live && !portrait ? .yellow : .primary)
+                    Image(systemName: camera.meter.liveActive ? "livephoto" : "livephoto.slash")
+                        .foregroundStyle(camera.meter.liveActive ? .yellow : .primary)
                 }
                 .buttonStyle(.glass).buttonBorderShape(.circle)
-                .disabled(portrait)
-                .accessibilityLabel(camera.options.live ? "实况照片开" : "实况照片关")
+                .disabled(camera.busy || !camera.meter.liveSupported)
+                .accessibilityLabel(camera.meter.liveSupported ? (camera.meter.liveActive ? "实况照片开" : "实况照片关") : "当前镜头不支持实况")
                 Spacer(minLength: 0)
                 Button {
                     switch camera.meter.director {
@@ -219,11 +234,11 @@ struct CameraScreen: View {
                         camera.zoom(min(15, max(0.5, (zoomBase ?? 1) * v.magnification)))
                     }.onEnded { _ in zoomBase = nil })
                     .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { v in
-                        guard abs(v.translation.width) > 80, abs(v.translation.height) < 70, count == 0 else { return }
+                        guard !camera.busy, abs(v.translation.width) > 80, abs(v.translation.height) < 70, count == 0 else { return }
                         camera.options.mode = v.translation.width < 0 ? .portrait : .photo
                     })
                 if camera.ready {
-                    Overlay(plan: plan, grid: grid, guides: guides, ai: camera.options.ai,
+                    Overlay(plan: plan, grid: grid, guides: guides, ai: camera.options.ai && !camera.meter.liveActive,
                             roll: camera.meter.roll, level: camera.options.level)
                         .allowsHitTesting(false)
                         .animation(.smooth(duration: 0.4), value: plan.aiCrop)
@@ -485,8 +500,10 @@ struct CameraScreen: View {
                         Label("从相册导入修图", systemImage: "photo.badge.plus")
                     }
                     Toggle("实况照片", isOn: $camera.options.live)
+                        .disabled(camera.busy || (!camera.meter.liveSupported && !camera.options.live))
+                    if !camera.meter.liveSupported { Text("当前镜头暂不支持实况").foregroundStyle(.secondary) }
                 } footer: {
-                    Text("导入的照片会用同样的 AI 识别、调色和构图处理，确认后另存为新照片，原图不变。实况照片保存拍摄前后约 1.5 秒的视频；开启后不做连拍优选、AI 裁切和校平，保证照片与视频画面一致。")
+                    Text("导入后自动修图，可切换风光或人像，另存为静态照片。实况保留原始无声动态片段，调色和人像虚化用于封面。实况开启时暂停连拍优选、裁切与校平。")
                 }
                 Section {
                     systemSettings
@@ -508,16 +525,41 @@ struct CameraScreen: View {
     }
 
     private var reviewTitle: String {
-        if camera.developing > 0 { return "处理中" }
+        if editing || camera.developing > 0 { return "处理中" }
+        if camera.importFailed { return "导入失败" }
         if camera.pendingImport { return "修图结果" }
         return camera.saveFailed ? "未保存" : (camera.saved ? "已存入照片" : "保存中")
+    }
+
+    @ViewBuilder private var retouchControls: some View {
+        if camera.pendingImport, let original = camera.lastOriginal {
+            VStack(spacing: 8) {
+                Picker("修图方案", selection: Binding(get: { camera.editStyle }, set: { next in
+                    camera.importPhoto(original, style: next, crop: camera.trimImport)
+                })) {
+                    ForEach(EditStyle.allCases, id: \.self) { style in
+                        Text(style.rawValue).tag(style)
+                    }
+                }.pickerStyle(.segmented)
+                Toggle("自动构图", isOn: Binding(get: { camera.trimImport }, set: { enabled in
+                    camera.importPhoto(original, style: camera.editStyle, crop: enabled)
+                })).font(.subheadline)
+            }.padding(.horizontal)
+        }
     }
 
     private var reviewScreen: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                if let data = camera.last, let image = UIImage(data: data) {
+                if editing {
+                    ProgressView(loadingPhoto ? "正在读取照片" : "正在分析光线、人物和构图")
+                } else if camera.importFailed {
+                    ContentUnavailableView("无法处理这张照片", systemImage: "photo", description: Text("请点左上角选择其他照片"))
+                } else if let data = camera.last, let image = UIImage(data: data) {
                     let original = camera.lastOriginal.flatMap { UIImage(data: $0) }
+                    if let player {
+                        VideoPlayer(player: player).padding(.horizontal)
+                    } else {
                     TipView(compareTip).padding(.horizontal)
                     Image(uiImage: comparing ? (original ?? image) : image).resizable().scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -529,11 +571,22 @@ struct CameraScreen: View {
                         .sensoryFeedback(.selection, trigger: comparing)
                         .accessibilityHint("按住对比原片")
                         .padding(.horizontal)
-                    if camera.lastLive && !comparing {
-                        Label("实况", systemImage: "livephoto").font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .glassEffect(.regular, in: .capsule)
                     }
+                    if let movie = camera.lastMovie, !comparing {
+                        Button {
+                            if let playing = player {
+                                playing.pause()
+                                player = nil
+                            } else {
+                                let playing = AVPlayer(url: movie.url)
+                                player = playing
+                                playing.play()
+                            }
+                        } label: {
+                            Label(player == nil ? "播放实况" : "查看封面", systemImage: "livephoto")
+                        }.buttonStyle(.glass)
+                    }
+                    retouchControls
                     Label(comparing ? "原片 · 未经 AI 调色与裁切" : camera.lastSelection,
                           systemImage: comparing ? "photo" : "sparkles")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -550,12 +603,12 @@ struct CameraScreen: View {
             }
             .navigationTitle(reviewTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { review = false } }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { review = false }.disabled(editing) }
                 ToolbarItem(placement: .topBarLeading) {
                     PhotosPicker(selection: $picked, matching: .images) { Image(systemName: "photo.badge.plus") }
-                        .accessibilityLabel("导入照片修图")
+                        .accessibilityLabel("导入照片修图").disabled(editing)
                 }
-                if let data = camera.last, let image = UIImage(data: data) {
+                if !editing, !camera.importFailed, let data = camera.last, let image = UIImage(data: data) {
                     ToolbarItem(placement: .bottomBar) {
                         ShareLink(item: Image(uiImage: image), preview: SharePreview("映光", image: Image(uiImage: image)))
                     }

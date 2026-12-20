@@ -1,9 +1,12 @@
+import Foundation
 import Vision
 import CoreImage
 
 final class VisionGuide {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var tags = ""
+    // The portable horizon detector reuses a large scratch grid across calls.
+    private static let meterLock = NSLock()
     private var tick = 0
     private var stabilizer = Stabilizer()
     private func screen(_ r: CGRect) -> CGRect {
@@ -17,7 +20,7 @@ final class VisionGuide {
     func read(_ frame: CIImage, iso: Float = 0, seconds: Float = 0, bias: Float = 0, still: Bool = false,
               mode: Mode = .photo) throws -> Plan {
         // Stills are analysed larger so eye landmarks and edge detail are measurable on small faces.
-        let scale = min(1, (still ? 1600 : 640) / frame.extent.height)
+        let scale = min(1, (still ? 1600 : 640) / max(frame.extent.width, frame.extent.height))
         let small = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let image = context.createCGImage(small, from: small.extent) else { throw Failure.noFrame }
         var r = Reading()
@@ -84,7 +87,9 @@ final class VisionGuide {
                 r.subject = Subject(box: screen(rect), face: false)
             }
         }
-        let w = still ? 384 : 144, h = w * 4 / 3
+        let factor = (still ? 512.0 : 192.0) / Double(max(image.width, image.height))
+        let w = max(24, Int((Double(image.width) * factor).rounded()))
+        let h = max(24, Int((Double(image.height) * factor).rounded()))
         var pixels = [UInt8](repeating: 0, count: w*h*4)
         let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
             guard let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -97,6 +102,23 @@ final class VisionGuide {
             return true
         }
         guard drawn else { throw Failure.noFrame }
+        // Median of the central face region limits the influence of hair and background.
+        r.faceLevels = boxes.prefix(8).map { box in
+            let area = box.insetBy(dx: box.width * 0.24, dy: box.height * 0.23)
+            let x0 = max(0, Int(area.minX * CGFloat(w))), x1 = min(w, Int(ceil(area.maxX * CGFloat(w))))
+            let y0 = max(0, Int(area.minY * CGFloat(h))), y1 = min(h, Int(ceil(area.maxY * CGFloat(h))))
+            guard x1 > x0, y1 > y0 else { return 0.5 }
+            var levels: [Int] = []
+            for j in y0..<y1 {
+                for i in x0..<x1 {
+                    let k = (j*w+i)*4
+                    let luma = 54*Int(pixels[k]) + 183*Int(pixels[k+1]) + 19*Int(pixels[k+2])
+                    levels.append(luma >> 8)
+                }
+            }
+            levels.sort()
+            return Float(levels[levels.count/2])/255
+        }
         let areas = boxes.isEmpty ? [r.subject?.box].compactMap { $0 } : boxes
         let regions = areas.prefix(8).map {
             LMRegion(x: Float($0.minX), y: Float($0.minY), w: Float($0.width), h: Float($0.height))
@@ -123,8 +145,10 @@ final class VisionGuide {
         }
         previous = pixels
         lastAnchor = r.subject?.anchor
+        Self.meterLock.lock()
         var stats = lmMeasure(pixels, Int32(w), Int32(h), regions, Int32(regions.count),
                               boxes.isEmpty ? 0 : 1, iso, seconds, motion, still ? 0 : bias)
+        Self.meterLock.unlock()
         // On-device scene labels cover what pixel statistics cannot tell apart reliably:
         // warm light versus warm objects, and haze (see Tests/bench/README.md).
         if ["sunset", "sunrise", "dusk", "twilight"].contains(where: { tags.contains($0) }) { stats.golden = max(stats.golden, 1) }

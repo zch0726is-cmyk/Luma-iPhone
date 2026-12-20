@@ -154,6 +154,7 @@ struct Reading {
     var subject: Subject?
     var photometry: LMLight?
     var faces: [CGRect] = []
+    var faceLevels: [Float] = []
     var quality: Float?
     // Stills only. Lowest eye openness among faces (0 closed, 1 open) and subject sharpness.
     var eyes: Float?
@@ -167,6 +168,7 @@ struct Reading {
 struct Plan {
     var light: LMLight?
     var faces: [CGRect] = []
+    var faceLevels: [Float] = []
     var quality: Float?
     var eyes: Float?
     var sharp: Float?
@@ -203,6 +205,7 @@ struct Plan {
         p.mask = r.mask
         p.light = r.photometry
         p.faces = r.faces
+        p.faceLevels = r.faceLevels
         p.quality = r.quality
         p.eyes = r.eyes
         p.sharp = r.sharp

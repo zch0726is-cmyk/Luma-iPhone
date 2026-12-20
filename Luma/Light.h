@@ -1,10 +1,12 @@
 #ifndef LUMA_LIGHT_H
 #define LUMA_LIGHT_H
+#include "ToneWeights.h"
 // Shared portable engine. The input is upright, top row first, display-referred sRGB RGBA.
 typedef struct { float x, y, w, h; } LMRegion;
 typedef struct {
     float mean, low, mid, high, white, nearWhite, clipped, warmth, subject, detail;
     float ev, shadows, shoulder, fill, strength, motion;
+    float learnedEV, learnedWarm, learnedGreen;
     int count, backlit, dark;
     // AI colour, measured per picture. All zero means "leave it alone".
     float wbWarm, wbGreen;      // log2 corrections applied in linear light (R/B axis, G axis)
@@ -290,6 +292,45 @@ static inline void lmScene(const unsigned char *pixels,int w,int h,LMLight *mp,c
 // auto exposure. Exposure decisions are made on statistics shifted back to bias 0, so the
 // returned ev is an absolute target that does not drift as the camera applies it.
 // Tone fields (shadows, fill, strength...) describe the pixels as they are. Stills pass 0.
+static inline void lmDense(const float *x,int n,const float *w,const float *b,float *z,int k,int hidden){
+    for(int j=0;j<k;j++){
+        float a=b[j];
+        for(int i=0;i<n;i++)a+=x[i]*w[i*k+j];
+        z[j]=hidden && a<0?.08f*a:a;
+    }
+}
+static inline float lmResidual(float x,float scale,float noise,float gain,float limit){
+    float a=lmMin(limit,lmMax(0,lmMin(1,lmAbs(x))*scale-noise)*gain);
+    return x<0?-a:a;
+}
+// Same sampling, moments, dense layers and dead bands as Tests/train_tone.py.
+static inline void lmLearn(const unsigned char *pixels,int w,int h,int faces,LMLight *m){
+    float x[24]={0},h1[48],h2[24],z[3];
+    x[17]=x[18]=x[19]=1;
+    for(int iy=0;iy<12;iy++)for(int ix=0;ix<12;ix++){
+        const unsigned char *p=pixels+4*((2*iy+1)*h/24*w+(2*ix+1)*w/24);
+        float r=p[0]/255.f,g=p[1]/255.f,b=p[2]/255.f;
+        float y=.2126f*r+.7152f*g+.0722f*b,hi=lmMax(r,lmMax(g,b)),lo=lmMin(r,lmMin(g,b));
+        float s=hi-lo,u=r-g,v=g-b;
+        float t[]={r,g,b,y*y,s,s*s,u,v,u*u,v*v,u*y*y,v*y*y,hi>.985f,lo<.025f};
+        for(int i=0;i<14;i++)x[i]+=t[i]/144;
+        for(int i=0;i<3;i++){
+            x[14+i]=lmMax(x[14+i],t[i]);
+            x[17+i]=lmMin(x[17+i],t[i]);
+        }
+        if(iy<4)x[20]+=y/48;
+        if(iy>=8)x[21]+=y/48;
+        x[22]+=u*v/144;
+    }
+    x[23]=faces?1:0;
+    for(int i=0;i<24;i++)x[i]=lmMin(5,lmMax(-5,(x[i]-lmMu[i])/lmStd[i]));
+    lmDense(x,24,lmW1,lmB1,h1,48,1);
+    lmDense(h1,48,lmW2,lmB2,h2,24,1);
+    lmDense(h2,24,lmW3,lmB3,z,3,0);
+    m->learnedEV=lmResidual(z[0],.43f,.048f,.65f,.17f);
+    m->learnedWarm=lmResidual(z[1],.34f,.022f,.68f,.13f);
+    m->learnedGreen=lmResidual(z[2],.24f,.016f,.68f,.095f);
+}
 static inline LMLight lmMeasure(const unsigned char *pixels, int w,int h,
                                 const LMRegion *boxes,int count,int faces,
                                 float iso,float seconds,float motion,float bias) {
@@ -379,6 +420,7 @@ static inline LMLight lmMeasure(const unsigned char *pixels, int w,int h,
     m.fill=m.count && faces?lmMin(.225f,lmMax(0,(.48f-m.subject)*.75f))*(1-.38f*noise):0;
     m.strength=lmMax(.22f,.83f-.27f*lights-.23f*noise-(faces?.13f:0)-.18f*lmLevel(lmAbs(m.warmth),.10f,.25f));
     lmScene(pixels,w,h,&m,hist,noise);
+    lmLearn(pixels,w,h,faces,&m);
     return m;
 }
 
@@ -436,6 +478,16 @@ static inline float lmMotion(const unsigned char *a,const unsigned char *b,int n
 // Neutral endpoints, highlight roll-off, bounded chroma. Input/output use display sRGB.
 static inline void lmColor(float r,float g,float b,LMLight m,int style,float local,float *out){
     if(style==0){
+        // Preserve deliberately coloured light, low-key scenes and specular highlights.
+        float protect=1-.88f*lmMax(m.golden,m.snow);
+        float e=m.learnedEV*protect*(m.dark?.20f:.8f);
+        float u=m.learnedWarm*protect,v=m.learnedGreen*protect;
+        if(e>0)e*=1-lmLevel(m.nearWhite,.04f,.23f);
+        r=lmUnit(r+r*(lmExp2(e+u*.5f-v/3)-1)*(1-lmLevel(r,.64f,1)));
+        g=lmUnit(g+g*(lmExp2(e+2*v/3)-1)*(1-lmLevel(g,.64f,1)));
+        b=lmUnit(b+b*(lmExp2(e-u*.5f-v/3)-1)*(1-lmLevel(b,.64f,1)));
+        m.wbWarm*=1-.60f*lmLevel(lmAbs(u),0,.055f);
+        m.wbGreen*=1-.60f*lmLevel(lmAbs(v),0,.04f);
         // AI colour: white balance in linear light, keeping luminance.
         if(m.wbWarm!=0 || m.wbGreen!=0){
             float gr=lmExp2(.5f*m.wbWarm-m.wbGreen/3), gg=lmExp2(2*m.wbGreen/3), gb=lmExp2(-.5f*m.wbWarm-m.wbGreen/3);

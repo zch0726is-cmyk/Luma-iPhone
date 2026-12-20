@@ -8,6 +8,7 @@ struct Recipe {
     let crop: CGRect
     let grain: Bool
     let boxes: [CGRect]
+    let faceMix: [CGFloat]
     let size: Int
     let baseCube: Data?
     let localCube: Data?
@@ -49,6 +50,18 @@ struct Recipe {
             let bright = min(1, max(0, (m.nearWhite - 0.02) / 0.12))
             sky = bright > 0.05 ? (CGFloat(m.horizon), -0.45 * bright) : nil
         } else { sky = nil }
+        let baseline = stats.fill
+        let amounts: [Float] = selected.indices.map { index in
+            guard plan.faceLevels.indices.contains(index) else { return baseline }
+            let y = plan.faceLevels[index]
+            let backlight = max(0, min(1, (stats.mean - y) * 4))
+            let ceiling: Float = stats.dark != 0 ? 0.08 : 0.16
+            let lift = min(ceiling, max(0, 0.44 - y) * (0.32 + 0.30 * backlight))
+            return min(0.20, lift + baseline * 0.20 * max(0, min(1, (0.50 - y) * 8)))
+        }
+        let peak = amounts.max() ?? 0
+        stats.fill = peak
+        faceMix = amounts.map { CGFloat($0 / max(peak, 0.001)) }
         baseCube = choice == .clear ? nil : table(0)
         localCube = choice != .clear && !selected.isEmpty && stats.fill > 0.012 ? table(1) : nil
     }
@@ -87,9 +100,16 @@ struct Recipe {
                 "inputPoint1": CIVector(x: e.midX, y: line + e.height * 0.16),
                 "inputColor0": CIColor.black, "inputColor1": CIColor.white
             ])?.outputImage?.cropped(to: e) {
+                let luma = CIVector(x: 0.4252, y: 1.4304, z: 0.1444, w: 0)
+                let bright = image.applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": luma, "inputGVector": luma, "inputBVector": luma,
+                    "inputBiasVector": CIVector(x: -0.64, y: -0.64, z: -0.64, w: 0)
+                ]).applyingFilter("CIColorClamp")
+                let highlightMask = mask.applyingFilter("CIMultiplyCompositing",
+                    parameters: [kCIInputBackgroundImageKey: bright])
                 let darker = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": sky.ev])
                 image = darker.applyingFilter("CIBlendWithMask", parameters: [
-                    kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: mask
+                    kCIInputBackgroundImageKey: image, kCIInputMaskImageKey: highlightMask
                 ]).cropped(to: e)
             }
         }
@@ -100,12 +120,12 @@ struct Recipe {
         var output = mapped(base, baseCube)
         if let localCube {
             var mask: CIImage?
-            for box in boxes {
+            for (box, weight) in zip(boxes, faceMix) where weight > 0.01 {
                 let center = CIVector(x: box.midX * e.width, y: (1-box.midY) * e.height)
                 let radius = max(box.width * e.width, box.height * e.height)
                 guard radius > 2, let spot = CIFilter(name: "CIRadialGradient", parameters: [
                     "inputCenter": center, "inputRadius0": 0.27*radius, "inputRadius1": 0.95*radius,
-                    "inputColor0": CIColor.white, "inputColor1": CIColor.black
+                    "inputColor0": CIColor(red: weight, green: weight, blue: weight), "inputColor1": CIColor.black
                 ])?.outputImage?.cropped(to: rect) else { continue }
                 if let prior = mask {
                     mask = spot.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: prior])
@@ -234,7 +254,7 @@ enum Bokeh {
                 note = "人像 · 智能分割"
             }
         }
-        guard let mask else { return (image, "未取得景深，已存为普通照片") }
+        guard let mask else { return (image, "未取得景深，保留背景") }
         return (blur(image, mask: mask.cropped(to: e), aperture: aperture), note)
     }
 }
@@ -310,23 +330,50 @@ final class Developer {
 
     // Retouch a photo from the library: no viewfinder to agree with and no gravity reading, so the
     // AI crop comes from the photo alone (and the aesthetics review), and nothing is levelled.
-    func edit(_ bytes: Data, options: Options) -> Developed {
+    func edit(_ bytes: Data, options: Options, style: EditStyle = .auto) -> Developed {
         guard let input = CIImage(data: bytes, options: [.applyOrientationProperty: true]) else {
             return Developed(photo: bytes, original: bytes, number: 1, count: 1, fallback: true, blink: false, note: "")
         }
         let upright = input.transformed(by: CGAffineTransform(translationX: -input.extent.minX, y: -input.extent.minY))
-        let plan = (try? VisionGuide().read(upright, iso: 0, seconds: 0, bias: 0, still: true, mode: .photo)) ?? Plan()
+        let exif = input.properties[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.floatValue ?? 0
+        let duration = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.floatValue ?? 0
+        guard let plan = try? VisionGuide().read(upright, iso: iso, seconds: duration, bias: 0,
+                                                still: true, mode: options.mode) else {
+            return Developed(photo: bytes, original: bytes, number: 1, count: 1, fallback: true, blink: false, note: "")
+        }
         var trim = unit, review = "", taste = plan.aesthetic
         if options.ai {
             (trim, review, taste) = reviewCrop(upright, trim: plan.aiCrop, base: plan.aesthetic)
         }
         let recipe = Recipe(choice: options.look, plan: plan, trim: trim, grain: options.grain, final: true)
-        let photo = recipe.render(upright, final: true)
+        var prepared = upright
+        var treatment = ""
+        if iso >= 800 {
+            prepared = prepared.applyingFilter("CINoiseReduction", parameters: [
+                "inputNoiseLevel": min(0.035, iso / 90000), "inputSharpness": 0.32
+            ]).cropped(to: upright.extent)
+            treatment = "暗部降噪"
+        }
+        if style == .portrait {
+            let result = Bokeh.still(prepared, bytes: bytes, oriented: upright.extent, prepare: { $0 },
+                                     plan: plan, aperture: options.aperture, context: context)
+            prepared = result.0
+            treatment = result.1
+        } else if style == .landscape {
+            prepared = prepared.clampedToExtent().applyingFilter("CIUnsharpMask", parameters: [
+                "inputRadius": min(18, upright.extent.width / 240), "inputIntensity": iso >= 800 ? 0.08 : 0.18
+            ]).cropped(to: upright.extent)
+            treatment = "风光层次"
+        }
+        let photo = recipe.render(prepared, final: true)
         let out = Developer.encode(photo, like: bytes, context: context)
         // The framing label already names the scene for landscapes ("风光 · 天空为主").
         let framed = trim != unit ? (plan.framing?.label ?? "AI 裁切") : nil
         var parts = framed.map { $0.hasPrefix(plan.scene) ? [] : [plan.scene] } ?? [plan.scene]
         if options.look == .auto { parts.append("AI 调色") }
+        if !treatment.isEmpty { parts.append(treatment) }
+        if recipe.localCube != nil { parts.append("分区补光") }
         if recipe.sky != nil { parts.append("渐变灰镜") }
         if let framed { parts.append(framed) }
         if !review.isEmpty { parts.append(review) }

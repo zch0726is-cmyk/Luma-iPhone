@@ -1,0 +1,25 @@
+{
+  "unique": 4233,
+  "train": 3528,
+  "test": 705,
+  "variants": 312,
+  "examples": 1100736,
+  "landscape": 1827,
+  "portrait": 2406,
+  "landscape_holdout": {
+    "before": 14.4936,
+    "after": 10.1656
+  },
+  "landscape_clean": {
+    "before": 0.0,
+    "after": 3.0654
+  },
+  "portrait_holdout": {
+    "before": 13.4467,
+    "after": 9.074
+  },
+  "portrait_clean": {
+    "before": 0.0,
+    "after": 2.5396
+  }
+}

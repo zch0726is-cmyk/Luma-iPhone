@@ -139,6 +139,17 @@ int main(void){
         for(int i=0;i<LW*LH;i++){int v=60+(i*37%150); img[4*i]=img[4*i+1]=img[4*i+2]=(unsigned char)v;}
         s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
         check(fabsf(s.wbGreen)<1e-6f && fabsf(s.wbWarm)<1e-6f,"neutral scene keeps its white balance");
+        // NumPy fixture from the exported weights. Both class branches must agree.
+        unsigned char patch[12*12*4]={0};
+        for(int i=0;i<144;i++){
+            patch[4*i]=i+55; patch[4*i+1]=i+72; patch[4*i+2]=i+34;
+        }
+        for(int f=0;f<2;f++){
+            LMLight ml=lmMeasure(patch,12,12,0,0,f,80,.004f,0,0);
+            check(fabsf(ml.learnedEV-(f?.08444639f:.00391303f))<.0001f,"trained exposure parity");
+            check(fabsf(ml.learnedWarm+(f?.09179974f:.04517834f))<.0001f,"trained temperature parity");
+            check(fabsf(ml.learnedGreen+.095f)<.0001f,"trained tint parity");
+        }
         // A zero-initialised meter must not tint anything (Swift builds LMLight() before analysis).
         LMLight z; memset(&z,0,sizeof z);
         for(int i=0;i<=10;i++){float g=i/10.f; lmColor(g,g,g,z,0,0,o); check(fabsf(o[0]-o[1])<1e-4f && fabsf(o[1]-o[2])<1e-4f,"no tint from an empty meter");}
