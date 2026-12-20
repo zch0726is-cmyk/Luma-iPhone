@@ -142,6 +142,10 @@ final class Capture: NSObject, ObservableObject {
 
     private func start() {
         guard requested else { return }
+        #if targetEnvironment(simulator)
+        startDemo()
+        return
+        #endif
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             report("请在系统设置中允许「映光」使用相机")
             return
@@ -606,3 +610,87 @@ extension Capture: AVCapturePhotoCaptureDelegate {
     }
 }
 
+
+
+#if targetEnvironment(simulator)
+// The Simulator has no camera. A drawn dusk landscape runs through the same analysis, framing
+// and preview pipeline so the interface can be checked; CI screenshots it (screens.yml).
+extension Capture {
+    private static let demoScene: CIImage = {
+        let w = 810, h = 1080
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return CIImage.empty() }
+        c.translateBy(x: 0, y: CGFloat(h)); c.scaleBy(x: 1, y: -1)   // draw top-down
+        let W = CGFloat(w), H = CGFloat(h), horizon = H * 0.47, shore = H * 0.62
+        func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(colorSpace: space, components: [r, g, b, 1])! }
+        if let sky = CGGradient(colorsSpace: space, colors: [rgb(0.16, 0.22, 0.38), rgb(0.55, 0.48, 0.55), rgb(0.93, 0.68, 0.48)] as CFArray,
+                                locations: [0, 0.6, 1]) {
+            c.drawLinearGradient(sky, start: .zero, end: CGPoint(x: 0, y: horizon), options: [])
+        }
+        if let sun = CGGradient(colorsSpace: space, colors: [rgb(1, 0.88, 0.7), CGColor(colorSpace: space, components: [1, 0.7, 0.5, 0])!] as CFArray,
+                                locations: [0, 1]) {
+            c.drawRadialGradient(sun, startCenter: CGPoint(x: W * 0.64, y: horizon - 40), startRadius: 0,
+                                 endCenter: CGPoint(x: W * 0.64, y: horizon - 40), endRadius: 210, options: [])
+        }
+        func ridge(_ base: CGFloat, _ amp: CGFloat, _ f: CGFloat, _ color: CGColor, bottom: CGFloat) {
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: 0, y: bottom))
+            for x in stride(from: CGFloat(0), through: W, by: 4) {
+                let y = base - amp * (0.6 * sin(x * f) + 0.3 * sin(x * f * 2.7 + 1.3) + 0.1 * sin(x * f * 7.1))
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addLine(to: CGPoint(x: W, y: bottom)); path.closeSubpath()
+            c.addPath(path); c.setFillColor(color); c.fillPath()
+        }
+        ridge(horizon - 30, 70, 0.006, rgb(0.42, 0.38, 0.47), bottom: horizon + 2)
+        ridge(horizon - 4, 46, 0.011, rgb(0.24, 0.22, 0.29), bottom: horizon + 2)
+        // Still water: the sky and ridges mirrored and darkened.
+        if let top = c.makeImage()?.cropping(to: CGRect(x: 0, y: 0, width: w, height: Int(horizon))) {
+            c.saveGState()
+            c.translateBy(x: 0, y: horizon * 2); c.scaleBy(x: 1, y: -1)
+            c.setAlpha(0.72)
+            c.draw(top, in: CGRect(x: 0, y: 0, width: W, height: horizon))
+            c.restoreGState()
+            c.setFillColor(CGColor(colorSpace: space, components: [0.05, 0.08, 0.14, 0.35])!)
+            c.fill(CGRect(x: 0, y: horizon, width: W, height: shore - horizon + 200))
+        }
+        ridge(shore + 30, 22, 0.009, rgb(0.09, 0.09, 0.1), bottom: H)
+        c.setStrokeColor(rgb(0.13, 0.12, 0.11)); c.setLineWidth(2)
+        for i in 0..<60 {
+            let x = CGFloat(i) * W / 60 + CGFloat((i * 37) % 11)
+            c.move(to: CGPoint(x: x, y: H)); c.addLine(to: CGPoint(x: x + CGFloat(i % 5) - 2, y: H - 60 - CGFloat((i * 53) % 90)))
+        }
+        c.strokePath()
+        guard let image = c.makeImage() else { return CIImage.empty() }
+        return CIImage(cgImage: image)
+    }()
+
+    func startDemo() {
+        DispatchQueue.main.async { self.problem = nil; self.ready = true }
+        demoTick()
+    }
+
+    private func demoTick() {
+        guard requested else { return }
+        let frame = Capture.demoScene
+        if let p = try? guide.read(frame, iso: 50, seconds: 1.0 / 250, mode: settings.mode) {
+            plan = p
+            let director: ZoomOwner = settings.ai ? .ai : .off
+            let value = Meter(plan: p, zoom: 1, minZoom: 0.5, lenses: [0.5, 1, 2, 5], iso: 50, speed: 250,
+                              bias: p.ev, front: false, flash: true, depth: false, director: director, roll: 0.004)
+            DispatchQueue.main.async { self.meter = value }
+        }
+        if previewRecipe?.look != settings.look || previewRecipe == nil {
+            previewRecipe = Recipe(choice: settings.look, plan: plan)
+        }
+        if let recipe = previewRecipe {
+            let display = recipe.render(frame, final: false)
+            if let image = preview.createCGImage(display, from: display.extent) {
+                DispatchQueue.main.async { self.finder.frame = image }
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 0.5) { self.demoTick() }
+    }
+}
+#endif
