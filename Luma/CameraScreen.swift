@@ -332,18 +332,19 @@ struct CameraScreen: View {
 
     private var controls: some View {
         HStack {
-            Button { if camera.last != nil { review = true } else { settings = true } } label: {
+            Button { review = true } label: {
                 Group {
                     if let data = camera.last, let thumb = thumbnail(data) {
                         Image(uiImage: thumb).resizable().scaledToFill()
+                            .overlay(Rectangle().stroke(Ink.faint, lineWidth: 0.6))
                     } else {
                         Color.clear
                     }
                 }
                 .frame(width: 42, height: 42).clipped()
-                .overlay(Rectangle().stroke(Ink.faint, lineWidth: 0.6))
             }
-            .accessibilityLabel(camera.last == nil ? "拍摄信息" : "查看上张照片")
+            .disabled(camera.last == nil)
+            .accessibilityLabel("查看上张照片")
             Spacer()
             Button(action: shutter) {
                 ZStack {
@@ -380,41 +381,93 @@ struct CameraScreen: View {
         Text(text).font(.word(11)).foregroundStyle(Ink.dim).lineSpacing(3)
     }
 
-    private var preferences: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Toggle("AI 构图", isOn: $camera.options.ai)
-                    caption("自动选择镜头与焦距，拍摄后裁到取景框。手动缩放后由你控制，轻点顶部的“手动”交还 AI。")
-                    Toggle("自动校平", isOn: $camera.options.level)
-                    Toggle("AI 调色", isOn: aiColour)
-                    Toggle("智能优选", isOn: $camera.options.bestShot)
-                } header: { Text("AI").tracking(3) }
-                Section {
-                    Toggle("姿势与站位提示", isOn: $guides)
-                    Toggle("九宫格", isOn: $grid)
-                    Toggle("胶片颗粒", isOn: $camera.options.grain)
-                    Toggle("同时保留原片", isOn: $camera.options.original)
-                } header: { Text("取景").tracking(3) }
-                Section {
-                    LabeledContent("场景", value: plan.scene)
-                    LabeledContent("测光", value: plan.advice)
-                    if let f = plan.framing { LabeledContent("取景", value: f.label) }
-                    LabeledContent("焦距", value: number(Double(camera.meter.zoom)) + "×")
-                    if portrait { LabeledContent("景深数据", value: camera.meter.depth ? "可用" : "改用智能分割") }
-                } header: { Text("此刻").tracking(3) }
-                Section {
-                    caption("左右滑动取景器切换拍照与人像。轻点对焦，双指缩放。取景框外的暗区是 AI 预计裁掉的部分。识别、构图和调色都在本机完成，站位建议只参考画面，请先确认周围安全。")
-                    systemSettings
+    // Settings as a page of type: hairline rows, 开 / 关 in words, no cards or pills.
+    private func row(_ title: String, _ value: Binding<Bool>, note: String? = nil) -> some View {
+        Button { value.wrappedValue.toggle() } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(title).font(.word(15)).tracking(1)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text(value.wrappedValue ? "开" : "关").font(.word(13)).tracking(2)
+                        Circle().fill(value.wrappedValue ? Ink.text : Color.clear)
+                            .overlay(Circle().stroke(Ink.dim, lineWidth: 0.6)).frame(width: 6, height: 6)
+                    }
+                    .foregroundStyle(value.wrappedValue ? Ink.text : Ink.dim)
                 }
+                if let note { caption(note) }
             }
-            .font(.word(14))
-            .scrollContentBackground(.hidden)
-            .background(Ink.paper)
-            .navigationTitle("设定").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { settings = false } }
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
         }
-        .tint(Ink.text)
+        .buttonStyle(.plain)
+        .accessibilityValue(value.wrappedValue ? "开" : "关")
+    }
+
+    private func fact(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.word(13)).tracking(1).foregroundStyle(Ink.dim)
+            Spacer()
+            Text(value).font(.readout(11)).foregroundStyle(Ink.text)
+        }
+        .padding(.vertical, 9)
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.word(11)).tracking(4).foregroundStyle(Ink.dim).padding(.top, 30).padding(.bottom, 4)
+            Divider().overlay(Ink.faint)
+            content()
+        }
+    }
+
+    private var preferences: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("设定").font(.word(13)).tracking(5)
+                Spacer()
+                Button("完成") { settings = false }.font(.word(13)).tracking(3).buttonStyle(.plain)
+            }
+            .padding(.horizontal, 26).frame(height: 56)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    section("AI") {
+                        row("AI 构图", $camera.options.ai, note: "自动选择镜头与焦距，拍摄后裁到取景框。手动缩放后由你控制，轻点顶部的“手动”交还 AI。")
+                        Divider().overlay(Ink.faint)
+                        row("自动校平", $camera.options.level)
+                        Divider().overlay(Ink.faint)
+                        row("AI 调色", aiColour)
+                        Divider().overlay(Ink.faint)
+                        row("智能优选", $camera.options.bestShot)
+                    }
+                    section("取景") {
+                        row("姿势与站位提示", $guides)
+                        Divider().overlay(Ink.faint)
+                        row("九宫格", $grid)
+                        Divider().overlay(Ink.faint)
+                        row("胶片颗粒", $camera.options.grain)
+                        Divider().overlay(Ink.faint)
+                        row("同时保留原片", $camera.options.original)
+                    }
+                    section("此刻") {
+                        fact("场景", plan.scene)
+                        fact("测光", plan.advice)
+                        if let f = plan.framing { fact("取景", f.label) }
+                        fact("焦距", number(Double(camera.meter.zoom)) + "×")
+                        if portrait { fact("景深数据", camera.meter.depth ? "可用" : "改用智能分割") }
+                    }
+                    section("说明") {
+                        caption("左右滑动取景器切换拍照与人像。轻点对焦，双指缩放。取景框外的暗区是 AI 预计裁掉的部分。识别、构图和调色都在本机完成，站位建议只参考画面，请先确认周围安全。")
+                            .padding(.vertical, 14)
+                        systemSettings.font(.word(13)).tracking(2).buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 26).padding(.bottom, 40)
+            }
+        }
+        .foregroundStyle(Ink.text)
+        .presentationBackground(Ink.paper)
+        .presentationCornerRadius(14)
     }
 
     private var systemSettings: some View {
@@ -539,8 +592,9 @@ struct Overlay: View {
                 }
                 ctx.stroke(corners, with: .color(ink.opacity(0.85)), lineWidth: 0.7)
             }
-            // Level: a short broken line; the middle segment tilts with the phone.
-            if let roll, abs(roll) < 0.14 {
+            // Level: a short broken line; the middle segment tilts with the phone. It shows only
+            // while the phone is slightly off level (or with the grid on), then gets out of the way.
+            if let roll, abs(roll) < 0.14, grid || abs(roll) * 180 / .pi >= 0.6 {
                 let c = CGPoint(x: w / 2, y: h / 2)
                 let steady = abs(roll) * 180 / .pi < 0.6
                 var reference = Path()

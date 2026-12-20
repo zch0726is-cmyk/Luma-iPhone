@@ -52,9 +52,11 @@ enum Framer {
         // gave the ground the larger share in 27 of 29 decisive cases, so ground-heavy is the default;
         // the sky gets the room only when it is clearly richer than the ground or it is a sunset.
         // A reflection is framed symmetrically on its axis.
-        if faces.isEmpty, let m = r.photometry, m.horizonConfidence > 0.5, m.horizon > 0.1, m.horizon < 0.9,
-           !(r.subject.map { $0.box.width * $0.box.height > 0.12 } ?? false) {
-            return landscape(m, subject: r.subject?.box)
+        // Saliency in a landscape often marks a broad scenic area rather than an object, so a confident
+        // sky line wins; only a compact subject (under 12% of the frame) is kept inside the crop.
+        if faces.isEmpty, let m = r.photometry, m.horizonConfidence > 0.5, m.horizon > 0.1, m.horizon < 0.9 {
+            let compact = r.subject.flatMap { $0.box.width * $0.box.height < 0.12 ? $0.box : nil }
+            return landscape(m, subject: compact)
         }
         guard let s = r.subject else { return nil }
         if s.face {

@@ -628,7 +628,7 @@ extension Capture {
         c.translateBy(x: 0, y: CGFloat(h)); c.scaleBy(x: 1, y: -1)   // draw top-down
         let W = CGFloat(w), H = CGFloat(h), horizon = H * 0.47, shore = H * 0.62
         func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> CGColor { CGColor(colorSpace: space, components: [r, g, b, 1])! }
-        if let sky = CGGradient(colorsSpace: space, colors: [rgb(0.16, 0.22, 0.38), rgb(0.55, 0.48, 0.55), rgb(0.93, 0.68, 0.48)] as CFArray,
+        if let sky = CGGradient(colorsSpace: space, colors: [rgb(0.36, 0.50, 0.70), rgb(0.72, 0.66, 0.70), rgb(0.98, 0.80, 0.62)] as CFArray,
                                 locations: [0, 0.6, 1]) {
             c.drawLinearGradient(sky, start: .zero, end: CGPoint(x: 0, y: horizon), options: [])
         }
@@ -647,8 +647,8 @@ extension Capture {
             path.addLine(to: CGPoint(x: W, y: bottom)); path.closeSubpath()
             c.addPath(path); c.setFillColor(color); c.fillPath()
         }
-        ridge(horizon - 30, 70, 0.006, rgb(0.42, 0.38, 0.47), bottom: horizon + 2)
-        ridge(horizon - 4, 46, 0.011, rgb(0.24, 0.22, 0.29), bottom: horizon + 2)
+        ridge(horizon - 30, 70, 0.006, rgb(0.55, 0.52, 0.60), bottom: horizon + 2)
+        ridge(horizon - 4, 46, 0.011, rgb(0.36, 0.34, 0.40), bottom: horizon + 2)
         // Still water: the sky and ridges mirrored and darkened.
         if let top = c.makeImage()?.cropping(to: CGRect(x: 0, y: 0, width: w, height: Int(horizon))) {
             c.saveGState()
@@ -656,11 +656,11 @@ extension Capture {
             c.setAlpha(0.72)
             c.draw(top, in: CGRect(x: 0, y: 0, width: W, height: horizon))
             c.restoreGState()
-            c.setFillColor(CGColor(colorSpace: space, components: [0.05, 0.08, 0.14, 0.35])!)
+            c.setFillColor(CGColor(colorSpace: space, components: [0.10, 0.16, 0.24, 0.25])!)
             c.fill(CGRect(x: 0, y: horizon, width: W, height: shore - horizon + 200))
         }
-        ridge(shore + 30, 22, 0.009, rgb(0.09, 0.09, 0.1), bottom: H)
-        c.setStrokeColor(rgb(0.13, 0.12, 0.11)); c.setLineWidth(2)
+        ridge(shore + 30, 22, 0.009, rgb(0.27, 0.29, 0.24), bottom: H)
+        c.setStrokeColor(rgb(0.36, 0.38, 0.30)); c.setLineWidth(2)
         for i in 0..<60 {
             let x = CGFloat(i) * W / 60 + CGFloat((i * 37) % 11)
             c.move(to: CGPoint(x: x, y: H)); c.addLine(to: CGPoint(x: x + CGFloat(i % 5) - 2, y: H - 60 - CGFloat((i * 53) % 90)))
