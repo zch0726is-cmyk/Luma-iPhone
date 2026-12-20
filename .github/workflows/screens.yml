@@ -12,7 +12,7 @@ jobs:
   screens:
     if: github.event.repository.private && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[screens]'))
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
       - name: Build for the Simulator
@@ -40,13 +40,15 @@ jobs:
           shoot() {
             name=$1; shift
             xcrun simctl launch "$dev" com.example.LumaFrame "$@"
-            sleep 14
+            sleep 7
             xcrun simctl io "$dev" screenshot "shots/$name.png"
+            sips -Z 900 -s format jpeg "shots/$name.png" --out "shots/$name.jpg" >/dev/null
             xcrun simctl terminate "$dev" com.example.LumaFrame || true
             sleep 2
           }
           xcrun simctl privacy "$dev" grant photos-add com.example.LumaFrame || true
-          shoot 0-intro -LumaMode photo
+          shoot 0-video -LumaMode video -introSeen YES
+          shoot 9-raw -LumaMode raw -introSeen YES
           shoot 1-photo -LumaMode photo -introSeen YES
           shoot 2-portrait -LumaMode portrait -introSeen YES
           shoot 3-grid -LumaMode photo -LumaGrid YES -introSeen YES
@@ -62,6 +64,6 @@ jobs:
           cd shots
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          tree=$(for f in *; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"; done | git mktree)
+          tree=$(for f in *.jpg device.txt; do printf '100644 blob %s\t%s\n' "$(git hash-object -w "$f")" "$f"; done | git mktree)
           commit=$(git commit-tree "$tree" -m "Simulator screenshots from $GITHUB_SHA")
           git push origin "$commit:refs/heads/shots-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

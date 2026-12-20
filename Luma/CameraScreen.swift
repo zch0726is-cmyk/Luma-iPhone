@@ -159,6 +159,8 @@ struct CameraScreen: View {
             #if targetEnvironment(simulator)
             let d = UserDefaults.standard
             if d.string(forKey: "LumaMode") == "portrait" { camera.options.mode = .portrait }
+            if d.string(forKey: "LumaMode") == "video" { camera.options.sound = false; camera.options.mode = .video }
+            if d.string(forKey: "LumaMode") == "raw" { camera.options.mode = .raw }
             if d.string(forKey: "LumaSheet") == "settings" { settings = true }
             if d.bool(forKey: "LumaGrid") { grid = true }
             if d.bool(forKey: "LumaAperture") { apertureOpen = true }
@@ -302,7 +304,7 @@ struct CameraScreen: View {
                 } else { camera.options.sound.toggle() }
             } label: {
                 Image(systemName: camera.meter.mic ? "mic.fill" : "mic.slash.fill")
-                    .foregroundStyle(camera.meter.mic ? .primary : .yellow)
+                    .foregroundStyle(camera.meter.mic ? Color.primary : Color.yellow)
             }.buttonStyle(.glass).disabled(lockedUI)
                 .accessibilityLabel(camera.meter.mic ? "关闭录音" : "开启录音")
             Spacer(minLength: 0)
@@ -385,8 +387,12 @@ struct CameraScreen: View {
             ZStack(alignment: .bottom) {
                 Color(white: 0.06)
                 Group {
+                    #if targetEnvironment(simulator)
+                    Feed(finder: camera.finder)
+                    #else
                     if filming { MovieFeed(preview: camera.moviePreview) }
                     else { Feed(finder: camera.finder) }
+                    #endif
                 }.frame(width: g.size.width, height: g.size.height)
                     .contentShape(Rectangle())
                     .onTapGesture { location in

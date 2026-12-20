@@ -292,6 +292,10 @@ final class Capture: NSObject, ObservableObject {
 
     private func rebuild() {
         defer { DispatchQueue.main.async { self.changing = false } }
+        #if targetEnvironment(simulator)
+        resetGuide()
+        return
+        #else
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized, recordingURL == nil, pending == nil else { return }
         do {
             try configure(front: settings.mode != .raw && input?.device.position == .front)
@@ -301,6 +305,7 @@ final class Capture: NSObject, ObservableObject {
         } catch {
             report("无法启用当前模式，请切换到拍照或重试")
         }
+        #endif
     }
 
     private func configure(front: Bool) throws {
@@ -1175,20 +1180,21 @@ extension Capture: AVCaptureFileOutputRecordingDelegate {
     }
 
     func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
             guard self.recordingURL == fileURL, self.requested else { self.endMovie(); return }
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             self.movieTimer = timer
             timer.schedule(deadline: .now(), repeating: .milliseconds(250))
-            timer.setEventHandler { [weak self] in
-                guard let self, self.recordingURL == fileURL else { return }
-                let text = RecordingPhase.clock(self.movie.recordedDuration.seconds)
-                let phase: RecordingPhase = self.movie.isRecordingPaused ? .paused : .running
-                if let d = self.input?.device { self.publish(d) }
+            timer.setEventHandler { [weak camera = self] in
+                guard let camera, camera.recordingURL == fileURL else { return }
+                let text = RecordingPhase.clock(camera.movie.recordedDuration.seconds)
+                let phase: RecordingPhase = camera.movie.isRecordingPaused ? .paused : .running
+                if let d = camera.input?.device { camera.publish(d) }
                 DispatchQueue.main.async {
-                    guard self.recording != .finishing && self.recording != .idle else { return }
-                    self.recording = phase
-                    if self.recordClock != text { self.recordClock = text }
+                    guard camera.recording != .finishing && camera.recording != .idle else { return }
+                    camera.recording = phase
+                    if camera.recordClock != text { camera.recordClock = text }
                 }
             }
             timer.resume()

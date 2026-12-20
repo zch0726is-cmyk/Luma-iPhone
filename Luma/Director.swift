@@ -10,6 +10,7 @@ enum Look: String, CaseIterable, Identifiable {
 
 enum Mode: String, CaseIterable, Identifiable {
     case video = "视频", photo = "拍照", portrait = "人像", raw = "RAW"
+    var id: String { rawValue }
 
     var supportsLive: Bool { self == .photo || self == .portrait }
     func swiped(left: Bool) -> Mode {
@@ -27,7 +28,6 @@ enum RecordingPhase {
         let t = elapsed.isFinite ? Int(min(359999, max(0, elapsed))) : 0
         return String(format: "%02d:%02d:%02d", t / 3600, (t / 60) % 60, t % 60)
     }
-    var id: String { rawValue }
 }
 
 // What the AI wants the picture to be. Coordinates are the current portrait viewfinder,
