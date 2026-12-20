@@ -10,12 +10,12 @@ precondition(Plan.make(Reading(people: 2, subject: portrait)).crop == full)
 precondition(Plan.make(Reading(light: 0.1)).look == .clear && Plan.make(Reading(light: 0.1)).scene == "夜景")
 precondition(Plan.make(Reading(highlights: 0.4)).ev < 0)
 precondition(Plan.make(Reading(labels: "lake seaside")).look == .clear && Plan.make(Reading(labels: "lake seaside")).scene == "风光")
-precondition(Plan.make(Reading(labels: "food")).look == .amber)
+precondition(Plan.make(Reading(labels: "food")).look == .clear && Plan.make(Reading(labels: "food")).scene == "美食")
 precondition(Plan.make(Reading(highlights: 0.12, labels: "city")).look == .clear)
 var stabilizer = Stabilizer()
 _ = stabilizer.feed(Reading(people: 1, subject: portrait))
-precondition(stabilizer.feed(Reading(light: 0.1)).look == .amber)
-precondition(stabilizer.feed(Reading(light: 0.1)).look == .neon)
+precondition(stabilizer.feed(Reading(light: 0.1)).scene == "人像") // one frame of a new scene is held back
+precondition(stabilizer.feed(Reading(light: 0.1)).scene == "夜景")
 var trimmed = 0
 for i in 0...80 {
     for j in 0...80 {
