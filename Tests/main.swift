@@ -105,3 +105,25 @@ var lut = [Float](repeating: 0, count: 17*17*17*4)
 lmCube(backlight, 1, 1, 17, &lut)
 precondition(lut.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
 print("Swift/C metering and color bridge passed.")
+
+
+// Landscape framing.
+var land = LMLight()
+land.horizonConfidence = 0.9; land.horizon = 0.5; land.skyDetail = 0.6
+let ground = Framer.ideal(Reading(photometry: land))!
+precondition(ground.label == "风光 · 地景为主" && !ground.zoomable)
+let groundCrop = Framer.fit(ground.view, keep: ground.keep, minimum: 0.7)
+let placed = (0.5 - groundCrop.minY) / groundCrop.height
+precondition(groundCrop.width < 1 && placed < 0.4, "horizon moves toward the upper third")
+land.skyDetail = 1.6
+let skyCrop = Framer.ideal(Reading(photometry: land))!
+precondition(skyCrop.label == "风光 · 天空为主")
+let skyPlaced = (0.5 - Framer.fit(skyCrop.view, keep: skyCrop.keep, minimum: 0.7).minY) / Framer.fit(skyCrop.view, keep: skyCrop.keep, minimum: 0.7).height
+precondition(skyPlaced > 0.6, "horizon moves toward the lower third")
+land.skyDetail = 0.6; land.mirror = 0.9; land.mirrorAxis = 0.52
+precondition(Framer.ideal(Reading(photometry: land))?.label == "倒影对称")
+land.mirror = 0; land.horizon = 0.34
+precondition(Framer.ideal(Reading(photometry: land))?.view == Framer.unit, "already on the third")
+land.horizonConfidence = 0.2
+precondition(Framer.ideal(Reading(photometry: land)) == nil, "no confident sky line, no landscape framing")
+print("Landscape framing passed.")

@@ -345,7 +345,7 @@ final class Capture: NSObject, ObservableObject {
     // framing engine wants. Changes need three agreeing readings, at least 18%, and 1.6 s apart.
     // Moving subjects only get large corrections. The final position is done by the still crop.
     private func direct(_ p: Plan, device d: AVCaptureDevice, now: Double) {
-        guard settings.ai, !userZoom, !d.isRampingVideoZoom, let f = p.framing else { aiSteady = 0; return }
+        guard settings.ai, !userZoom, !d.isRampingVideoZoom, let f = p.framing, f.zoomable else { aiSteady = 0; return }
         let m = d.displayVideoZoomFactorMultiplier
         let current = d.videoZoomFactor * m
         let low = d.minAvailableVideoZoomFactor * m

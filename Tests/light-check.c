@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../Luma/Light.h"
 
 #define W 144
@@ -97,6 +98,52 @@ int main(void){
     float sc=lmSharp(crisp,64,64),ss=lmSharp(soft,64,64);
     check(sc>2*ss && ss>=0,"blur lowers sharpness");
     check(lmSharp(crisp,4,4)<0,"tiny crop rejected");
+    // Scene recognition on synthetic landscapes (320 x 240, sky line at 40%).
+    {
+        enum{LW=320,LH=240}; static unsigned char img[LW*LH*4];
+        unsigned seed=7;
+        #define RND() ((seed=seed*1103515245u+12345u)>>16&255)
+        for(int y=0;y<LH;y++)for(int x=0;x<LW;x++){
+            unsigned char *p=img+4*(y*LW+x);
+            if(y<96){int t=y*40/96; p[0]=(unsigned char)(110+t); p[1]=(unsigned char)(160+t/2); p[2]=230;}
+            else{int n=(int)RND()%60; p[0]=(unsigned char)(40+n/2); p[1]=(unsigned char)(90+n); p[2]=(unsigned char)(35+n/3);}
+            p[3]=255;
+        }
+        LMLight s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
+        check(s.horizonConfidence>.5f && fabsf(s.horizon-.4f)<.05f,"sky line found at 40%");
+        check(s.snow<.2f && s.mirror<.5f,"no snow, no reflection in a meadow");
+        // Still lake: mirror the sky and a ridge into the lower half.
+        for(int y=0;y<LH/2;y++)for(int x=0;x<LW;x++){
+            unsigned char *p=img+4*(y*LW+x);
+            int ridge=60+(int)(25*sinf(x*.05f)+12*sinf(x*.13f));
+            if(y<ridge){int t=y*30/LH; p[0]=(unsigned char)(120+t); p[1]=(unsigned char)(165+t); p[2]=235;}
+            else{p[0]=70;p[1]=(unsigned char)(85+(x*7%23));p[2]=60;}
+            unsigned char *q=img+4*((LH-1-y)*LW+x);
+            q[0]=(unsigned char)(p[0]*.8f); q[1]=(unsigned char)(p[1]*.8f); q[2]=(unsigned char)(p[2]*.85f);
+        }
+        s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
+        check(s.mirror>.5f && fabsf(s.mirrorAxis-.5f)<.06f,"reflection found on its axis");
+        // Snowfield under a blue sky.
+        for(int y=0;y<LH;y++)for(int x=0;x<LW;x++){
+            unsigned char *p=img+4*(y*LW+x);
+            if(y<80){p[0]=90;p[1]=140;p[2]=220;} else {int n=(int)RND()%14; p[0]=(unsigned char)(214+n); p[1]=(unsigned char)(222+n); p[2]=(unsigned char)(236+n/2);}
+        }
+        s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
+        check(s.snow>.5f && s.whiteLift==0,"snow recognised and not stretched");
+        // Grey card scene with a green cast: the correction points the other way, a neutral one is left alone.
+        for(int i=0;i<LW*LH;i++){int v=60+(i*37%150); img[4*i]=(unsigned char)v; img[4*i+1]=(unsigned char)(v*1.12f>255?255:v*1.12f); img[4*i+2]=(unsigned char)v;}
+        s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
+        check(s.wbGreen<-.01f,"green cast is reduced");
+        float o[4]; lmColor(.5f,.56f,.5f,s,0,0,o);
+        check(o[1]-o[0]<.06f-.005f,"grey moves back toward neutral");
+        for(int i=0;i<LW*LH;i++){int v=60+(i*37%150); img[4*i]=img[4*i+1]=img[4*i+2]=(unsigned char)v;}
+        s=lmMeasure(img,LW,LH,0,0,0,100,.004f,0,0);
+        check(fabsf(s.wbGreen)<1e-6f && fabsf(s.wbWarm)<1e-6f,"neutral scene keeps its white balance");
+        // A zero-initialised meter must not tint anything (Swift builds LMLight() before analysis).
+        LMLight z; memset(&z,0,sizeof z);
+        for(int i=0;i<=10;i++){float g=i/10.f; lmColor(g,g,g,z,0,0,o); check(fabsf(o[0]-o[1])<1e-4f && fabsf(o[1]-o[2])<1e-4f,"no tint from an empty meter");}
+        #undef RND
+    }
     printf("Light.h closed-loop checks passed: %d. Dim face %.2f (old loop %.2f), start -0.4 EV -> %+.2f, start +0.5 EV -> %+.2f.\n",
            passed,faceDim,faceOld,a,b);
     return 0;

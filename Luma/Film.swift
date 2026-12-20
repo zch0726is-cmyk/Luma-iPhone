@@ -34,7 +34,7 @@ struct Recipe {
         }
         var stats = plan.light ?? LMLight()
         if choice != .auto { stats.strength = 1 }
-        self.grain = grain && style != 0 && stats.dark == 0 && stats.strength > 0.46
+        self.grain = grain && style != 4 && stats.dark == 0 && stats.strength > 0.46
         func table(_ amount: Float) -> Data {
             var floats = [Float](repeating: 0, count: 4*dimension*dimension*dimension)
             lmCube(stats, style, amount, Int32(dimension), &floats)

@@ -19,6 +19,7 @@ struct Framing {
     var view: CGRect
     var keep: CGRect
     var label: String
+    var zoomable = true   // landscapes are re-framed by the crop only, never zoomed into
 }
 
 enum Framer {
@@ -47,6 +48,14 @@ enum Framer {
             let view = place(CGPoint(x: u.midX, y: u.midY), at: CGPoint(x: 0.5, y: 0.40), size: size)
             return Framing(view: view, keep: keep, label: "合影")
         }
+        // Landscape: the sky line goes on a third. In the reference set (Tests/bench) photographers
+        // gave the ground the larger share in 27 of 29 decisive cases, so ground-heavy is the default;
+        // the sky gets the room only when it is clearly richer than the ground or it is a sunset.
+        // A reflection is framed symmetrically on its axis.
+        if faces.isEmpty, let m = r.photometry, m.horizonConfidence > 0.5, m.horizon > 0.1, m.horizon < 0.9,
+           !(r.subject.map { $0.box.width * $0.box.height > 0.12 } ?? false) {
+            return landscape(m, subject: r.subject?.box)
+        }
         guard let s = r.subject else { return nil }
         if s.face {
             let face = s.box
@@ -73,6 +82,19 @@ enum Framer {
         let view = place(CGPoint(x: b.midX, y: b.midY), at: CGPoint(x: side(b.midX), y: 0.5),
                          size: max(b.width, b.height) / 0.62)
         return Framing(view: view, keep: keep, label: "主体")
+    }
+
+    static func landscape(_ m: LMLight, subject: CGRect?) -> Framing {
+        let mirror = m.mirror > 0.5 && m.mirrorAxis > 0.25 && m.mirrorAxis < 0.75
+        let line = CGFloat(mirror ? m.mirrorAxis : m.horizon)
+        let skyFirst = m.skyDetail > 1.2 || (m.golden > 0.6 && m.skyDetail > 0.9)
+        let t: CGFloat = mirror ? 0.5 : (skyFirst ? 2.0 / 3 : 1.0 / 3)
+        let label = mirror ? "倒影对称" : (skyFirst ? "风光 · 天空为主" : "风光 · 地景为主")
+        var keep = CGRect(x: 0.15, y: line - 0.04, width: 0.7, height: 0.08)
+        if let b = subject { keep = keep.union(b.insetBy(dx: -b.width * 0.1, dy: -b.height * 0.1)) }
+        let size: CGFloat = 0.78
+        let view = abs(line - t) < 0.06 ? unit : CGRect(x: 0.5 - size / 2, y: line - t * size, width: size, height: size)
+        return Framing(view: view, keep: keep, label: label, zoomable: false)
     }
 
     // The crop that gets as close to the view as the frame allows. Keeps every side at least
@@ -194,11 +216,16 @@ struct Plan {
         else if city { p.scene = "街景" }
         else { p.scene = r.warm ? "暖光" : "日常" }
 
-        if dark && human { p.look = .amber }
-        else if dark { p.look = .neon }
-        else if human || food || r.warm { p.look = .amber }
-        else if sky { p.look = .tide }
-        else if city && r.highlights > 0.09 { p.look = .clear }
+        // AI colour: no scene filters. Every picture gets the measured correction (white balance,
+        // levels, contrast, vibrance from Light.h), which leaves good pictures nearly untouched.
+        p.look = .clear
+        if !human && !dark, let m = r.photometry {
+            if m.snow > 0.5 { p.scene = "雪景" }
+            else if m.golden > 0.6 && (sky || m.horizonConfidence > 0.5) { p.scene = "日落" }
+            else if m.haze > 0.5 { p.scene = "雾景" }
+            else if m.mirror > 0.5 && m.horizonConfidence > 0.3 { p.scene = "倒影" }
+            else if !food && m.horizonConfidence > 0.5 && m.sky > 0.08 { p.scene = "风光" }
+        }
         p.ev = r.photometry?.ev ?? (r.highlights > 0.14 ? -0.45 : (dark ? -0.25 : (human && r.light < 0.57 ? 0.25 : 0)))
         p.subject = r.subject
         if r.people > 1 {

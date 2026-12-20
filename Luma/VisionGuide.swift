@@ -120,8 +120,13 @@ final class VisionGuide {
         }
         previous = pixels
         lastAnchor = r.subject?.anchor
-        let stats = lmMeasure(pixels, Int32(w), Int32(h), regions, Int32(regions.count),
+        var stats = lmMeasure(pixels, Int32(w), Int32(h), regions, Int32(regions.count),
                               boxes.isEmpty ? 0 : 1, iso, seconds, motion, still ? 0 : bias)
+        // On-device scene labels cover what pixel statistics cannot tell apart reliably:
+        // warm light versus warm objects, and haze (see Tests/bench/README.md).
+        if ["sunset", "sunrise", "dusk", "twilight"].contains(where: { tags.contains($0) }) { stats.golden = max(stats.golden, 1) }
+        if ["fog", "haze", "mist", "smog"].contains(where: { tags.contains($0) }) { stats.haze = 1 }
+        if tags.contains("snow") { stats.snow = max(stats.snow, 0.8) }
         r.photometry = stats
         r.light = Double(stats.mean)
         r.highlights = Double(stats.nearWhite)
